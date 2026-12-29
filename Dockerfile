@@ -12,16 +12,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /workspace
 
-# 1. Clone ACE-Step 1.5 & install exact pinned compatible dependencies
+# 1. Install matching PyTorch + TorchAudio + TorchVision (CUDA 12.4) so zero ABI mismatch
+RUN pip install --no-cache-dir \
+      "torch==2.6.0" "torchvision==0.21.0" "torchaudio==2.6.0" \
+      --index-url https://download.pytorch.org/whl/cu124
+
+# 2. Clone ACE-Step 1.5 & install exact pinned dependencies WITHOUT upgrading torch
 RUN git clone --depth 1 https://github.com/ace-step/ACE-Step-1.5.git /workspace/ACE-Step-1.5 && \
     pip install --no-cache-dir \
+      "torch==2.6.0" "torchvision==0.21.0" "torchaudio==2.6.0" \
       "transformers==4.57.3" "huggingface-hub<1.0" "diffusers==0.35.2" \
       peft lycoris-lora librosa soundfile scipy pydub runpod requests \
       loguru einops omegaconf safetensors accelerate vector-quantize-pytorch \
       diskcache toml lightning mutagen py3langid hangul-romanize pypinyin
 
-# 2. Pre-download ACE-Step 1.5 SFT + 4B LM checkpoints into the image (or mount Network Volume at /runpod-volume)
-# Note: For ultra-fast cold starts (<20s), keep checkpoints on a RunPod Network Volume (/runpod-volume/ACE-Step-1.5)
 COPY handler.py /workspace/handler.py
 
 CMD ["python3", "-u", "/workspace/handler.py"]
