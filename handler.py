@@ -13,9 +13,9 @@ import base64
 import glob
 import os
 import re
-import shutilshutil.copy2 = shutil.copyfile
-shutil.copystat = lambda *a, **kw: None
-import subprocess
+import shutil
+shutil.copy2 = shutil.copyfile
+shutil.copystat = lambda *a, **kw: Noneimport subprocess
 import tarfile
 import tempfile
 import urllib.request
