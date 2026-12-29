@@ -13,7 +13,8 @@ import base64
 import glob
 import os
 import re
-import shutil
+import shutilshutil.copy2 = shutil.copyfile
+shutil.copystat = lambda *a, **kw: None
 import subprocess
 import tarfile
 import tempfile
