@@ -14,27 +14,37 @@ import glob
 import os
 import re
 import shutil
-shutil.copy2 = shutil.copyfile
-shutil.copystat = lambda *a, **kw: Noneimport subprocess
+import subprocess
+import sys
 import tarfile
 import tempfile
+import traceback
 import urllib.request
 from pathlib import Path
 
+# RunPod Global Volume (/runpod-volume) is object-backed and forbids chmod/utime/copystat
+sys.dont_write_bytecode = True
+shutil.copy2 = shutil.copyfile
+shutil.copystat = lambda *a, **kw: None
+
 import runpod
 
-# Prefer persistent RunPod Network Volume if attached
-ROOT = "/runpod-volume/ACE-Step-1.5" if os.path.exists("/runpod-volume/ACE-Step-1.5") else os.environ.get("ACESTEP_ROOT", "/workspace/ACE-Step-1.5")
-CKPT = os.path.join(ROOT, "checkpoints")
-LORA_ROOT = os.path.join(ROOT, "lora_output_egypt")
+# Always import ACE-Step Python code from fast local container SSD (/workspace/ACE-Step-1.5)
+# and load heavy checkpoints + LoRAs from RunPod Global Volume (/runpod-volume/ACE-Step-1.5)
+CODE_ROOT = os.environ.get("ACESTEP_ROOT", "/workspace/ACE-Step-1.5")
+DATA_ROOT = "/runpod-volume/ACE-Step-1.5" if os.path.exists("/runpod-volume/ACE-Step-1.5/checkpoints") else CODE_ROOT
+CKPT = os.path.join(DATA_ROOT, "checkpoints")
+LORA_ROOT = os.path.join(DATA_ROOT, "lora_output_egypt")
 LORA_BACKUP_URL = os.environ.get("DODO_LORA_BACKUP_URL", "https://audio.mra-tech.shop/_backups/dodo_v1_loras_backup.tar.gz")
 
-import sys
-sys.path.insert(0, ROOT)
+sys.path.insert(0, CODE_ROOT)
 
 from acestep.handler import AceStepHandler
 from acestep.llm_inference import LLMHandler
 from acestep.inference import GenerationParams, GenerationConfig, generate_music
+
+# Never attempt to overwrite model .py files inside the read-heavy Global Volume
+AceStepHandler._sync_model_code_if_needed = lambda self, *a, **kw: None
 
 dit = None
 llm = None
@@ -80,7 +90,7 @@ def _init_models():
         return
     _ensure_loras_downloaded()
     dit = AceStepHandler()
-    msg, ok = dit.initialize_service(project_root=ROOT, config_path="acestep-v15-sft", device="cuda", offload_to_cpu=False)
+    msg, ok = dit.initialize_service(project_root=DATA_ROOT, config_path="acestep-v15-sft", device="cuda", offload_to_cpu=False)
     if not ok:
         raise RuntimeError(f"DiT init failed: {msg}")
     llm = LLMHandler()
