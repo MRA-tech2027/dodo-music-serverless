@@ -1,11 +1,12 @@
 """
-Dodo Model v1 — RunPod Serverless Worker (4-LoRA Egyptian Music Engine)
-- Cold-starts from RunPod Network Volume (/runpod-volume) or auto-downloads LoRAs from R2
-- Supports all 4 specialized Egyptian LoRAs:
+Dodo Model v1 — RunPod Serverless Worker (4-LoRA Egyptian Music Engine + Demucs + Seed-VC 44.1kHz Human Vocals)
+- Cold-starts from RunPod Global Volume (/runpod-volume/ACE-Step-1.5) for checkpoints & 4 Egyptian LoRAs
+- Supports all 4 specialized Egyptian LoRAs with clean unload/reload switching:
     1. mahraganat_lora (151-track Mahraganat 2026 + Mizmar + Maqamat)
     2. final_lora      (100% human-verified Egyptian Pop/Vocal pronunciation)
     3. female_lora     (Egyptian Female & Duet)
     4. maqamat_lora    (Classical Arabic Maqamat: Rast / Hijaz / Saba)
+- Optional 99% Human Studio Vocal Conversion (Demucs htdemucs -> Seed-VC Singing 44.1kHz F0/RMVPE -> Studio Mix)
 - Applies Golden Studio Mastering EQ (-11 LUFS, 320k/128k MP3) and returns base64 MP3
 - Zero idle cost when no users are generating!
 """
@@ -28,14 +29,18 @@ shutil.copy2 = shutil.copyfile
 shutil.copystat = lambda *a, **kw: None
 
 import runpod
+import torch
 
 # Always import ACE-Step Python code from fast local container SSD (/workspace/ACE-Step-1.5)
 # and load heavy checkpoints + LoRAs from RunPod Global Volume (/runpod-volume/ACE-Step-1.5)
 CODE_ROOT = os.environ.get("ACESTEP_ROOT", "/workspace/ACE-Step-1.5")
+SEED_VC_ROOT = os.environ.get("SEED_VC_ROOT", "/workspace/seed-vc")
 DATA_ROOT = "/runpod-volume/ACE-Step-1.5" if os.path.exists("/runpod-volume/ACE-Step-1.5/checkpoints") else CODE_ROOT
 CKPT = os.path.join(DATA_ROOT, "checkpoints")
 LORA_ROOT = os.path.join(DATA_ROOT, "lora_output_egypt")
 LORA_BACKUP_URL = os.environ.get("DODO_LORA_BACKUP_URL", "https://audio.mra-tech.shop/_backups/dodo_v1_loras_backup.tar.gz")
+STUDIO_VOICE_BASE_URL = os.environ.get("DODO_STUDIO_VOICES_URL", "https://audio.mra-tech.shop/_studio_voices")
+STUDIO_VOICE_CACHE = "/tmp/studio_voices"
 
 sys.path.insert(0, CODE_ROOT)
 
@@ -72,6 +77,10 @@ def _adapter(name: str) -> str:
 def _ensure_lora(mode: str, scale: float):
     global current_lora_mode
     if mode != current_lora_mode:
+        try:
+            dit.unload_lora()
+        except Exception:
+            pass
         if mode == "none":
             dit.set_use_lora(False)
         else:
@@ -101,6 +110,144 @@ def _init_models():
     print("=== DODO MODEL V1 SERVERLESS WORKER READY ===", flush=True)
 
 
+def _resolve_studio_voice(voice_id: str, voice_ref_b64: str, tmpdir: str) -> str:
+    """Resolve either user-uploaded custom voice (base64) or a built-in Egyptian Studio Voice."""
+    if voice_ref_b64:
+        p = os.path.join(tmpdir, "custom_voice_ref.wav")
+        raw = os.path.join(tmpdir, "custom_voice_raw")
+        with open(raw, "wb") as f:
+            f.write(base64.b64decode(voice_ref_b64))
+        # Normalize & trim to 25s max mono/44.1kHz clean WAV for Seed-VC
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", raw, "-t", "25", "-ar", "44100", "-ac", "1", p],
+            check=True,
+        )
+        return p
+
+    if not voice_id or voice_id in ("none", "default", "auto"):
+        return ""
+
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", voice_id)
+    if not safe_id:
+        return ""
+
+    # 1. Check built-in container studio_voices & Global Volume first
+    os.makedirs(STUDIO_VOICE_CACHE, exist_ok=True)
+    cached = os.path.join(STUDIO_VOICE_CACHE, f"{safe_id}.wav")
+    if os.path.exists(cached) and os.path.getsize(cached) > 10000:
+        return cached
+
+    for base_dir in ("/workspace/studio_voices", "/runpod-volume/studio_voices"):
+        for ext in ("wav", "mp3"):
+            local_p = os.path.join(base_dir, f"{safe_id}.{ext}")
+            if os.path.exists(local_p):
+                subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-i", local_p, "-t", "25", "-ar", "44100", "-ac", "1", cached],
+                    check=True,
+                )
+                return cached
+
+    # 2. Fallback: fetch from Cloudflare R2 (~50ms)
+
+    for ext in ("wav", "mp3"):
+        url = f"{STUDIO_VOICE_BASE_URL}/{safe_id}.{ext}"
+        dl_p = os.path.join(STUDIO_VOICE_CACHE, f"{safe_id}_dl.{ext}")
+        try:
+            urllib.request.urlretrieve(url, dl_p)
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", dl_p, "-t", "25", "-ar", "44100", "-ac", "1", cached],
+                check=True,
+            )
+            os.remove(dl_p)
+            print(f"[DODO STUDIO VOICE] Cached '{safe_id}' from R2 OK!", flush=True)
+            return cached
+        except Exception as e:
+            print(f"[DODO STUDIO VOICE] Fetch {url} skipped: {e}", flush=True)
+    return ""
+
+
+def _apply_human_voice_conversion(song_wav: str, target_voice_wav: str, tmpdir: str, semi_tone_shift: int = 0) -> str:
+    """
+    99% Human Studio Vocal Pipeline:
+      1. Demucs (htdemucs, 2-stems) separates vocals + instrumental bed (~1.5s on GPU)
+      2. Seed-VC Singing 44.1kHz (--f0-condition True, RMVPE pitch) converts vocals to real human voice (~5s)
+      3. FFmpeg studio vocal chain + mix back onto instrumental bed
+    Returns path to mixed WAV (or original song_wav on fallback).
+    """
+    try:
+        torch.cuda.empty_cache()
+        sep_dir = os.path.join(tmpdir, "demucs_out")
+        print("[DODO HUMAN VC] Step 1/3: Separating vocals with Demucs (htdemucs)...", flush=True)
+        subprocess.run(
+            [
+                sys.executable, "-m", "demucs",
+                "-n", "htdemucs",
+                "--two-stems=vocals",
+                "-d", "cuda",
+                "-o", sep_dir,
+                song_wav,
+            ],
+            check=True,
+        )
+        vocals_list = glob.glob(os.path.join(sep_dir, "**", "vocals.wav"), recursive=True)
+        inst_list = glob.glob(os.path.join(sep_dir, "**", "no_vocals.wav"), recursive=True)
+        if not vocals_list or not inst_list:
+            raise RuntimeError("Demucs did not produce vocals.wav / no_vocals.wav")
+        vocals_wav, inst_wav = vocals_list[0], inst_list[0]
+
+        vc_out_dir = os.path.join(tmpdir, "seed_vc_out")
+        os.makedirs(vc_out_dir, exist_ok=True)
+        print(f"[DODO HUMAN VC] Step 2/3: Converting vocals with Seed-VC 44.1kHz (shift={semi_tone_shift})...", flush=True)
+        subprocess.run(
+            [
+                sys.executable, os.path.join(SEED_VC_ROOT, "inference.py"),
+                "--source", vocals_wav,
+                "--target", target_voice_wav,
+                "--output", vc_out_dir,
+                "--f0-condition", "True",
+                "--diffusion-steps", "30",
+                "--inference-cfg-rate", "0.7",
+                "--semi-tone-shift", str(semi_tone_shift),
+                "--fp16", "True",
+            ],
+            cwd=SEED_VC_ROOT,
+            check=True,
+        )
+        vc_wavs = sorted(glob.glob(os.path.join(vc_out_dir, "**", "*.wav"), recursive=True))
+        if not vc_wavs:
+            raise RuntimeError("Seed-VC did not produce an output WAV")
+        human_vocals = vc_wavs[0]
+
+        mixed_wav = os.path.join(tmpdir, "human_mixed.wav")
+        print("[DODO HUMAN VC] Step 3/3: Mixing 99% human vocals + studio reverb onto music bed...", flush=True)
+        filter_complex = (
+            "[0:a]highpass=f=85,equalizer=f=280:t=q:w=1.2:g=-1.5,"
+            "equalizer=f=3200:t=q:w=1.4:g=2.2,equalizer=f=10500:t=q:w=1.2:g=1.8,"
+            "acompressor=threshold=-16dB:ratio=2.8:attack=8:release=90:makeup=1.5,"
+            "aecho=0.85:0.88:42:0.16,volume=1.08[vox];"
+            "[1:a]volume=0.94[inst];"
+            "[vox][inst]amix=inputs=2:duration=longest:normalize=0[out]"
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-i", human_vocals,
+                "-i", inst_wav,
+                "-filter_complex", filter_complex,
+                "-map", "[out]",
+                "-ar", "44100", "-ac", "2",
+                mixed_wav,
+            ],
+            check=True,
+        )
+        print("[DODO HUMAN VC] 99% Human Studio Vocal pipeline complete!", flush=True)
+        return mixed_wav
+    except Exception as e:
+        print(f"[DODO HUMAN VC] Fallback to original Dodo vocals due to error: {e}", flush=True)
+        traceback.print_exc()
+        return song_wav
+
+
 def handler(event):
     _init_models()
     inp = event.get("input", {})
@@ -112,6 +259,9 @@ def handler(event):
     bitrate = inp.get("bitrate", "320k")
     cover_strength = float(inp.get("cover_strength", 0.55))
     ref_b64 = inp.get("ref_audio_b64", "")
+    studio_voice = inp.get("studio_voice", "none")
+    voice_ref_b64 = inp.get("voice_ref_b64", "")
+    semi_tone_shift = int(inp.get("semi_tone_shift", 0))
 
     full_style = f"{style}, {vocal_type} vocals" if vocal_type != "instrumental" else f"{style}, instrumental"
     ly = "[Instrumental]" if vocal_type == "instrumental" else (lyrics or "[Verse]\nDodo Model v1")
@@ -189,14 +339,28 @@ def handler(event):
         if not wavs:
             return {"error": f"Generation failed: {res}"}
 
+        final_wav = wavs[0]
+        vc_applied = False
+        if vocal_type != "instrumental" and not is_duet:
+            target_voice = _resolve_studio_voice(studio_voice, voice_ref_b64, tmpdir)
+            if target_voice:
+                converted = _apply_human_voice_conversion(final_wav, target_voice, tmpdir, semi_tone_shift)
+                vc_applied = converted != final_wav
+                final_wav = converted
+
         out_mp3 = os.path.join(tmpdir, "mastered.mp3")
         filt = "highpass=f=30,equalizer=f=65:t=q:w=1.2:g=3.5,equalizer=f=3200:t=q:w=1.5:g=2.0,equalizer=f=10000:t=q:w=1.0:g=2.0,acompressor=threshold=-14dB:ratio=3:attack=10:release=120:makeup=2,loudnorm=I=-11:TP=-1.0:LRA=7"
         subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-i", wavs[0], "-af", filt, "-ac", "2", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", bitrate, out_mp3],
+            ["ffmpeg", "-y", "-v", "error", "-i", final_wav, "-af", filt, "-ac", "2", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", bitrate, out_mp3],
             check=True,
         )
         audio_b64 = base64.b64encode(Path(out_mp3).read_bytes()).decode("ascii")
-        return {"audio_b64": audio_b64, "content_type": "audio/mpeg", "lora_used": current_lora_mode}
+        return {
+            "audio_b64": audio_b64,
+            "content_type": "audio/mpeg",
+            "lora_used": current_lora_mode,
+            "studio_voice_applied": vc_applied,
+        }
 
 
 if __name__ == "__main__":
