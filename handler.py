@@ -285,7 +285,7 @@ def handler(event):
     batch_size = max(1, min(2, int(inp.get("batch_size", 1))))
 
     full_style = f"{style}, {vocal_type} vocals" if vocal_type != "instrumental" else f"{style}, instrumental"
-    ly = "[Instrumental]" if vocal_type == "instrumental" else (lyrics or "[Verse]\nDodo Model v1")
+    ly = "[Instrumental]" if vocal_type == "instrumental" else (lyrics.strip() if lyrics.strip() else ("" if ref_b64 else "[Verse]\nDodo Model v1"))
     has_ar = bool(re.search(r"[\u0600-\u06FF]", ly))
     sl = full_style.lower()
     is_eg = has_ar or any(k in sl for k in ("egypt", "shaabi", "trap", "arabic", "mahragan", "maqam"))
