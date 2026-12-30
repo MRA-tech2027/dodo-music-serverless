@@ -273,35 +273,154 @@ def _apply_human_voice_conversion(song_wav: str, target_voice_wav: str, tmpdir: 
         return song_wav
 
 
-def _prepare_clean_remix_source(ref_path: str, tmpdir: str) -> str:
-    """Strip old drums/percussion via Demucs (--two-stems=drums) so Remix never has double-drums clash."""
+def _prepare_remix_stems(ref_path: str, tmpdir: str):
+    """
+    Separate uploaded song via Demucs (4-stems in 1 GPU pass):
+      - no_drums.wav (vocals + bass + melody, ZERO old drums -> no double-drums clash)
+      - orig_vocals.wav (pure original singer, if vocals are present above -42dB RMS)
+    """
     try:
+        import numpy as np
+        import soundfile as sf
         torch.cuda.empty_cache()
         sep_dir = os.path.join(tmpdir, "remix_demucs")
-        print("[DODO REMIX] Stripping old drums with Demucs (htdemucs --two-stems=drums)...", flush=True)
+        print("[DODO DJ REMIX] Separating 4 stems with Demucs (htdemucs)...", flush=True)
         subprocess.run(
             [
                 sys.executable, "-m", "demucs",
                 "-n", "htdemucs",
-                "--two-stems=drums",
                 "-d", "cuda",
                 "-o", sep_dir,
                 ref_path,
             ],
             check=True,
         )
-        no_drums = glob.glob(os.path.join(sep_dir, "**", "no_drums.wav"), recursive=True)
-        if no_drums and os.path.exists(no_drums[0]):
-            print("[DODO REMIX] Clean drumless source ready (vocals + melody only)!", flush=True)
-            return no_drums[0]
+        voc_l = glob.glob(os.path.join(sep_dir, "**", "vocals.wav"), recursive=True)
+        bass_l = glob.glob(os.path.join(sep_dir, "**", "bass.wav"), recursive=True)
+        other_l = glob.glob(os.path.join(sep_dir, "**", "other.wav"), recursive=True)
+        if not (voc_l and bass_l and other_l):
+            return ref_path, ""
+
+        voc_wav, bass_wav, other_wav = voc_l[0], bass_l[0], other_l[0]
+        no_drums_wav = os.path.join(tmpdir, "no_drums.wav")
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-i", voc_wav, "-i", bass_wav, "-i", other_wav,
+                "-filter_complex", "[0:a][1:a][2:a]amix=inputs=3:duration=longest:normalize=0[out]",
+                "-map", "[out]", "-ar", "44100", "-ac", "2",
+                no_drums_wav,
+            ],
+            check=True,
+        )
+        # Check if original song actually contains singing vocals (RMS > 0.008 ~ -42dB)
+        data, _ = sf.read(voc_wav, dtype="float32")
+        rms = float(np.sqrt(np.mean(np.square(data)))) if data.size else 0.0
+        has_voc = rms > 0.008
+        print(f"[DODO DJ REMIX] Stems ready! vocals_rms={rms:.4f} (has_vocals={has_voc})", flush=True)
+        return no_drums_wav, (voc_wav if has_voc else "")
     except Exception as e:
-        print(f"[DODO REMIX] Drum-strip fallback to original audio: {e}", flush=True)
-    return ref_path
+        print(f"[DODO DJ REMIX] Stem separation fallback to original audio: {e}", flush=True)
+        return ref_path, ""
+
+
+def _mix_dj_remix_vocals(remix_bed_wav: str, orig_vocals_wav: str, tmpdir: str) -> str:
+    """Layer original singer's crystal-clear vocals onto the newly generated instrumental remix beat."""
+    try:
+        mixed_wav = os.path.join(tmpdir, "dj_remix_mixed.wav")
+        print("[DODO DJ REMIX] Mixing original vocals onto new remix arrangement with vocal-pocket EQ...", flush=True)
+        filter_complex = (
+            "[0:a]highpass=f=90,equalizer=f=260:t=q:w=1.3:g=-1.5,"
+            "equalizer=f=3400:t=q:w=1.4:g=2.5,equalizer=f=11000:t=q:w=1.1:g=2.0,"
+            "acompressor=threshold=-15dB:ratio=2.8:attack=6:release=80:makeup=2.0,"
+            "aecho=0.82:0.86:40|66:0.16|0.10,volume=1.12[vox];"
+            "[1:a]equalizer=f=3000:t=q:w=1.2:g=-2.0,volume=0.88[inst];"
+            "[vox][inst]amix=inputs=2:duration=shortest:normalize=0[out]"
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-i", orig_vocals_wav,
+                "-i", remix_bed_wav,
+                "-filter_complex", filter_complex,
+                "-map", "[out]",
+                "-ar", "48000", "-ac", "2",
+                mixed_wav,
+            ],
+            check=True,
+        )
+        return mixed_wav
+    except Exception as e:
+        print(f"[DODO DJ REMIX] Mix fallback to remix bed: {e}", flush=True)
+        return remix_bed_wav
+
+
+def _handle_separate_stems(inp: dict) -> dict:
+    """Fast 4-stem AI separation (vocals, drums, bass, other) via Demucs without loading ACE-Step models!"""
+    audio_url = inp.get("audio_url", "")
+    audio_b64 = inp.get("audio_b64", "")
+    if not audio_url and not audio_b64:
+        return {"error": "audio_url or audio_b64 is required"}
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        src_path = os.path.join(tmpdir, "input_audio")
+        if audio_url:
+            req = urllib.request.Request(audio_url, headers={"User-Agent": "MRA-Dodo-Worker/1.0"})
+            with urllib.request.urlopen(req, timeout=45) as resp, open(src_path, "wb") as f:
+                f.write(resp.read())
+        else:
+            with open(src_path, "wb") as f:
+                f.write(base64.b64decode(audio_b64))
+
+        # Probe duration so all 4 MP3 stems stay safely under RunPod's 20MB JSON response limit
+        dur_sec = 180.0
+        try:
+            pr = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", src_path],
+                capture_output=True, text=True, timeout=15,
+            )
+            val = float((pr.stdout or "").strip())
+            if val > 0:
+                dur_sec = val
+        except Exception:
+            pass
+        stem_br = "128k" if dur_sec > 150 else "160k"
+
+        sep_dir = os.path.join(tmpdir, "demucs_4stems")
+        print(f"[DODO STEMS] Separating 4 stems (dur={dur_sec:.1f}s, br={stem_br}) with Demucs htdemucs...", flush=True)
+        subprocess.run(
+            [
+                sys.executable, "-m", "demucs",
+                "-n", "htdemucs",
+                "-d", "cuda",
+                "-o", sep_dir,
+                src_path,
+            ],
+            check=True,
+        )
+        stems_out = {}
+        for stem_name in ("vocals", "drums", "bass", "other"):
+            found = glob.glob(os.path.join(sep_dir, "**", f"{stem_name}.wav"), recursive=True)
+            if not found:
+                continue
+            mp3_p = os.path.join(tmpdir, f"{stem_name}.mp3")
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", found[0], "-ac", "2", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", stem_br, mp3_p],
+                check=True,
+            )
+            stems_out[f"{stem_name}_b64"] = base64.b64encode(Path(mp3_p).read_bytes()).decode("ascii")
+
+        if not stems_out:
+            return {"error": "Demucs produced no stems"}
+        print(f"[DODO STEMS] Done! Returned {len(stems_out)} stems OK!", flush=True)
+        return {"stems": stems_out, "duration": dur_sec}
 
 
 def handler(event):
-    _init_models()
     inp = event.get("input", {})
+    if inp.get("task") == "separate_stems":
+        return _handle_separate_stems(inp)
+    _init_models()
     style = inp.get("style", "Egyptian Arabic Pop")
     lyrics = inp.get("lyrics", "")
     vocal_type = inp.get("vocal_type", "male")
@@ -398,9 +517,11 @@ def handler(event):
             thinking=not bool(ref_path),
             use_cot_language=False,
         )
+        orig_vocals_wav = ""
+        dj_vocal_lock = False
         if ref_path:
-            # Strip old drums first so the remixed beat never clashes with original percussion!
-            clean_ref = _prepare_clean_remix_source(ref_path, tmpdir)
+            # Separate 4 stems: strip old drums so new beat never clashes, and keep original vocals for DJ Remix!
+            clean_ref, orig_vocals_wav = _prepare_remix_stems(ref_path, tmpdir)
             pkw["src_audio"] = clean_ref
             # Workaround upstream ACE-Step SFT CFG bug: keep audio_cover_strength=1.0
             # and map user slider to cover_noise_strength (0.0=fresh remix, 0.4=closer to original)
@@ -408,6 +529,15 @@ def handler(event):
             gen_fields = getattr(GenerationParams, "__dataclass_fields__", {})
             if "cover_noise_strength" in gen_fields:
                 pkw["cover_noise_strength"] = round(max(0.0, min(0.55, (cover_strength - 0.3) * 0.7)), 2)
+
+            # DJ Vocal-Lock Mode: when user uploads a full song with vocals & leaves lyrics empty (not instrumental),
+            # generate a 100% pure instrumental new arrangement locked to the original song, then overlay the
+            # crystal-clear original singer's vocals on top!
+            if orig_vocals_wav and vocal_type != "instrumental" and not lyrics.strip():
+                dj_vocal_lock = True
+                pkw["lyrics"] = "[Instrumental]"
+                pkw["caption"] = f"{full_style}, pure instrumental beat and new arrangement, no vocals, no singing"
+                print("[DODO DJ REMIX] DJ Vocal-Lock active: generating pure instrumental remix bed for original singer!", flush=True)
 
         out_dir = os.path.join(tmpdir, "out")
         os.makedirs(out_dir, exist_ok=True)
@@ -452,9 +582,12 @@ def handler(event):
         vc_applied_any = False
         for idx, raw_wav in enumerate(wavs[:batch_size]):
             final_wav = raw_wav
-            if target_voice:
-                track_tmp = os.path.join(tmpdir, f"vc_{idx}")
-                os.makedirs(track_tmp, exist_ok=True)
+            track_tmp = os.path.join(tmpdir, f"trk_{idx}")
+            os.makedirs(track_tmp, exist_ok=True)
+            if dj_vocal_lock and orig_vocals_wav:
+                # Overlay 100% real original singer's vocals onto the brand new instrumental remix beat!
+                final_wav = _mix_dj_remix_vocals(final_wav, orig_vocals_wav, track_tmp)
+            elif target_voice:
                 converted = _apply_human_voice_conversion(final_wav, target_voice, track_tmp, semi_tone_shift)
                 if converted != final_wav:
                     vc_applied_any = True
