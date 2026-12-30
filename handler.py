@@ -239,13 +239,13 @@ def _apply_human_voice_conversion(song_wav: str, target_voice_wav: str, tmpdir: 
         human_vocals = vc_wavs[0]
 
         mixed_wav = os.path.join(tmpdir, "human_mixed.wav")
-        print("[DODO HUMAN VC] Step 3/3: Mixing 99% human vocals + studio reverb onto music bed...", flush=True)
+        print("[DODO HUMAN VC] Step 3/3: Mixing 99% human vocals + commercial studio chain onto music bed...", flush=True)
         filter_complex = (
-            "[0:a]highpass=f=85,equalizer=f=280:t=q:w=1.2:g=-1.5,"
-            "equalizer=f=3200:t=q:w=1.4:g=2.2,equalizer=f=10500:t=q:w=1.2:g=1.8,"
-            "acompressor=threshold=-16dB:ratio=2.8:attack=8:release=90:makeup=1.5,"
-            "aecho=0.85:0.88:42:0.16,volume=1.08[vox];"
-            "[1:a]volume=0.94[inst];"
+            "[0:a]highpass=f=85,equalizer=f=260:t=q:w=1.3:g=-1.8,"
+            "equalizer=f=3400:t=q:w=1.4:g=2.5,equalizer=f=11500:t=q:w=1.1:g=2.2,"
+            "acompressor=threshold=-16dB:ratio=2.8:attack=6:release=85:makeup=1.8,"
+            "aecho=0.82:0.86:38|64:0.15|0.10,volume=1.08[vox];"
+            "[1:a]volume=0.93[inst];"
             "[vox][inst]amix=inputs=2:duration=longest:normalize=0[out]"
         )
         subprocess.run(
@@ -255,7 +255,7 @@ def _apply_human_voice_conversion(song_wav: str, target_voice_wav: str, tmpdir: 
                 "-i", inst_wav,
                 "-filter_complex", filter_complex,
                 "-map", "[out]",
-                "-ar", "44100", "-ac", "2",
+                "-ar", "48000", "-ac", "2",
                 mixed_wav,
             ],
             check=True,
@@ -282,6 +282,7 @@ def handler(event):
     studio_voice = inp.get("studio_voice", "none")
     voice_ref_b64 = inp.get("voice_ref_b64", "")
     semi_tone_shift = int(inp.get("semi_tone_shift", 0))
+    batch_size = max(1, min(2, int(inp.get("batch_size", 1))))
 
     full_style = f"{style}, {vocal_type} vocals" if vocal_type != "instrumental" else f"{style}, instrumental"
     ly = "[Instrumental]" if vocal_type == "instrumental" else (lyrics or "[Verse]\nDodo Model v1")
@@ -290,7 +291,11 @@ def handler(event):
     is_eg = has_ar or any(k in sl for k in ("egypt", "shaabi", "trap", "arabic", "mahragan", "maqam"))
     is_duet = "duet" in sl
     is_female = ("female" in sl) and not is_duet
-    wants_shaabi = any(k in sl for k in ("shaabi", "mahragan", "mizmar", "trap", "chipsy", "moled", "808", "مهرجان", "شعبي", "كابونجا", "مرشدي", "مزمار"))
+    # Separate street Mizmar/Moled Mahraganat (mahraganat_lora) from clean commercial Pop-Trap/Shaabi (final_lora)
+    wants_mahraganat = any(k in sl for k in (
+        "mahragan", "mizmar", "chipsy", "moled", "moulid", "morshedy", "kabonga",
+        "مهرجان", "مزمار", "مولد", "كابونجا", "مرشدي", "شيبسي", "اورج"
+    ))
 
     if is_eg:
         if is_female:
@@ -300,7 +305,7 @@ def handler(event):
             full_style = f"solo female woman singer, clear high-pitched soprano feminine vocals, NO male voice, egyptian_female_shaabi, {clean_style}"
             ly = re.sub(r"\[(Intro|Verse\s*\d*|Pre-Chorus|Chorus|Bridge|Outro)\]", r"[\1 - Female Vocal]", ly, flags=re.I)
         elif is_duet:
-            if wants_shaabi:
+            if wants_mahraganat:
                 _ensure_lora("mahraganat_lora", 0.60)
                 clean_style = re.sub(r"egyptian_shaabi_trap\s*,?\s*", "", full_style, flags=re.I)
                 full_style = f"egyptian_mahraganat_2026, energetic vocal duet between female woman singer and male mahraganat singer, alternating woman and man vocals, {clean_style}"
@@ -316,14 +321,15 @@ def handler(event):
                 sec_idx[0] += 1
                 return f"[{sec} - {role}]"
             ly = re.sub(r"\[(Intro|Verse\s*\d*|Pre-Chorus|Chorus|Bridge|Outro)\]", _tag_duet, ly, flags=re.I)
-        elif wants_shaabi:
-            _ensure_lora("mahraganat_lora", 0.65)
+        elif wants_mahraganat:
+            _ensure_lora("mahraganat_lora", 0.60)
             full_style = re.sub(r"egyptian_shaabi_trap\s*,?\s*", "", full_style, flags=re.I)
             if "egyptian_mahraganat_2026" not in full_style.lower():
                 full_style = f"egyptian_mahraganat_2026, {full_style}"
         elif any(k in sl for k in ("maqam", "tarab", "oud", "hijaz", "rast", "saba", "bayati", "kurd", "مقام", "طرب", "عود", "موال", "رسمي", "كلاسيك")):
             _ensure_lora("maqamat_lora", 0.85)
         else:
+            # Clean commercial Egyptian Pop, Trap, Shaabi Anthem -> final_lora (0.85) for crystal-clear Arabic pronunciation
             _ensure_lora("final_lora", 0.85)
     else:
         _ensure_lora("none", 0.0)
@@ -354,32 +360,69 @@ def handler(event):
 
         out_dir = os.path.join(tmpdir, "out")
         os.makedirs(out_dir, exist_ok=True)
-        res = generate_music(dit, llm, GenerationParams(**pkw), GenerationConfig(batch_size=1, audio_format="wav"), save_dir=out_dir)
-        wavs = sorted(glob.glob(os.path.join(out_dir, "**", "*.wav"), recursive=True))
+        try:
+            res = generate_music(dit, llm, GenerationParams(**pkw), GenerationConfig(batch_size=batch_size, audio_format="wav"), save_dir=out_dir)
+            wavs = sorted(glob.glob(os.path.join(out_dir, "**", "*.wav"), recursive=True))
+        except torch.cuda.OutOfMemoryError:
+            print("[DODO BATCH] OOM on batch_size=2, falling back to 2x sequential batch_size=1 on same worker...", flush=True)
+            torch.cuda.empty_cache()
+            wavs = []
+            for seq_i in range(batch_size):
+                seq_dir = os.path.join(out_dir, f"seq_{seq_i}")
+                os.makedirs(seq_dir, exist_ok=True)
+                res = generate_music(dit, llm, GenerationParams(**pkw), GenerationConfig(batch_size=1, audio_format="wav"), save_dir=seq_dir)
+                wavs.extend(sorted(glob.glob(os.path.join(seq_dir, "**", "*.wav"), recursive=True)))
+
         if not wavs:
             return {"error": f"Generation failed: {res}"}
 
-        final_wav = wavs[0]
-        vc_applied = False
+        target_voice = ""
         if vocal_type != "instrumental" and not is_duet:
             target_voice = _resolve_studio_voice(studio_voice, voice_ref_b64, tmpdir)
+
+        # Keep RunPod JSON response safely under 20MB when returning 2 long tracks
+        eff_bitrate = bitrate
+        if len(wavs) > 1 and bitrate == "320k":
+            if duration_sec > 240:
+                eff_bitrate = "192k"
+            elif duration_sec > 180:
+                eff_bitrate = "256k"
+
+        filt = (
+            "highpass=f=28,"
+            "equalizer=f=60:t=q:w=1.2:g=3.2,"
+            "equalizer=f=250:t=q:w=1.4:g=-1.0,"
+            "equalizer=f=3400:t=q:w=1.5:g=2.2,"
+            "equalizer=f=11000:t=q:w=1.0:g=2.2,"
+            "acompressor=threshold=-13dB:ratio=2.8:attack=8:release=110:makeup=2,"
+            "loudnorm=I=-10.5:TP=-1.0:LRA=7"
+        )
+        tracks_b64 = []
+        vc_applied_any = False
+        for idx, raw_wav in enumerate(wavs[:batch_size]):
+            final_wav = raw_wav
             if target_voice:
-                converted = _apply_human_voice_conversion(final_wav, target_voice, tmpdir, semi_tone_shift)
-                vc_applied = converted != final_wav
+                track_tmp = os.path.join(tmpdir, f"vc_{idx}")
+                os.makedirs(track_tmp, exist_ok=True)
+                converted = _apply_human_voice_conversion(final_wav, target_voice, track_tmp, semi_tone_shift)
+                if converted != final_wav:
+                    vc_applied_any = True
                 final_wav = converted
 
-        out_mp3 = os.path.join(tmpdir, "mastered.mp3")
-        filt = "highpass=f=30,equalizer=f=65:t=q:w=1.2:g=3.5,equalizer=f=3200:t=q:w=1.5:g=2.0,equalizer=f=10000:t=q:w=1.0:g=2.0,acompressor=threshold=-14dB:ratio=3:attack=10:release=120:makeup=2,loudnorm=I=-11:TP=-1.0:LRA=7"
-        subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-i", final_wav, "-af", filt, "-ac", "2", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", bitrate, out_mp3],
-            check=True,
-        )
-        audio_b64 = base64.b64encode(Path(out_mp3).read_bytes()).decode("ascii")
+            out_mp3 = os.path.join(tmpdir, f"mastered_{idx}.mp3")
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", final_wav, "-af", filt, "-ac", "2", "-ar", "48000", "-c:a", "libmp3lame", "-b:a", eff_bitrate, out_mp3],
+                check=True,
+            )
+            tracks_b64.append(base64.b64encode(Path(out_mp3).read_bytes()).decode("ascii"))
+
         return {
-            "audio_b64": audio_b64,
+            "audio_b64": tracks_b64[0],
+            "tracks_b64": tracks_b64,
+            "count": len(tracks_b64),
             "content_type": "audio/mpeg",
             "lora_used": current_lora_mode,
-            "studio_voice_applied": vc_applied,
+            "studio_voice_applied": vc_applied_any,
         }
 
 
