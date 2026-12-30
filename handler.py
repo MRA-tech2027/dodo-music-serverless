@@ -48,8 +48,24 @@ from acestep.handler import AceStepHandler
 from acestep.llm_inference import LLMHandler
 from acestep.inference import GenerationParams, GenerationConfig, generate_music
 
-# Never attempt to overwrite model .py files inside the read-heavy Global Volume
+# Never attempt to overwrite model .py files or re-download unused turbo/1.7B models on 20GB NVMe
 AceStepHandler._sync_model_code_if_needed = lambda self, *a, **kw: None
+for _mod_name in (
+    "acestep.model_downloader",
+    "acestep.core.generation.handler.init_service_downloads",
+    "acestep.core.generation.handler.init_service_orchestrator",
+):
+    try:
+        import importlib
+        _m = importlib.import_module(_mod_name)
+        for _fn in ("check_main_model_exists", "check_model_exists"):
+            if hasattr(_m, _fn):
+                setattr(_m, _fn, lambda *a, **kw: True)
+        for _fn in ("ensure_main_model", "ensure_dit_model", "ensure_lm_model"):
+            if hasattr(_m, _fn):
+                setattr(_m, _fn, lambda *a, **kw: (True, "local NVMe ready"))
+    except Exception:
+        pass
 
 dit = None
 llm = None
