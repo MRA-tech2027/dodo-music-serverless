@@ -130,13 +130,18 @@ def _init_models():
     print("=== DODO MODEL V1 SERVERLESS WORKER READY ===", flush=True)
 
 
-def _resolve_studio_voice(voice_id: str, voice_ref_b64: str, tmpdir: str) -> str:
-    """Resolve either user-uploaded custom voice (base64) or a built-in Egyptian Studio Voice."""
-    if voice_ref_b64:
+def _resolve_studio_voice(voice_id: str, voice_ref_b64: str, tmpdir: str, voice_ref_url: str = "") -> str:
+    """Resolve either user-uploaded custom voice (URL or base64) or a built-in Egyptian Studio Voice."""
+    if voice_ref_url or voice_ref_b64:
         p = os.path.join(tmpdir, "custom_voice_ref.wav")
         raw = os.path.join(tmpdir, "custom_voice_raw")
-        with open(raw, "wb") as f:
-            f.write(base64.b64decode(voice_ref_b64))
+        if voice_ref_url:
+            req = urllib.request.Request(voice_ref_url, headers={"User-Agent": "MRA-Dodo-Worker/1.0"})
+            with urllib.request.urlopen(req, timeout=30) as resp, open(raw, "wb") as f:
+                f.write(resp.read())
+        else:
+            with open(raw, "wb") as f:
+                f.write(base64.b64decode(voice_ref_b64))
         # Normalize & trim to 25s max mono/44.1kHz clean WAV for Seed-VC
         subprocess.run(
             ["ffmpeg", "-y", "-v", "error", "-i", raw, "-t", "25", "-ar", "44100", "-ac", "1", p],
@@ -279,13 +284,16 @@ def handler(event):
     bitrate = inp.get("bitrate", "320k")
     cover_strength = float(inp.get("cover_strength", 0.55))
     ref_b64 = inp.get("ref_audio_b64", "")
+    ref_url = inp.get("ref_audio_url", "")
     studio_voice = inp.get("studio_voice", "none")
     voice_ref_b64 = inp.get("voice_ref_b64", "")
+    voice_ref_url = inp.get("voice_ref_url", "")
     semi_tone_shift = int(inp.get("semi_tone_shift", 0))
     batch_size = max(1, min(2, int(inp.get("batch_size", 1))))
 
+    has_ref_audio = bool(ref_url or ref_b64)
     full_style = f"{style}, {vocal_type} vocals" if vocal_type != "instrumental" else f"{style}, instrumental"
-    ly = "[Instrumental]" if vocal_type == "instrumental" else (lyrics.strip() if lyrics.strip() else ("" if ref_b64 else "[Verse]\nDodo Model v1"))
+    ly = "[Instrumental]" if vocal_type == "instrumental" else (lyrics.strip() if lyrics.strip() else ("" if has_ref_audio else "[Verse]\nDodo Model v1"))
     has_ar = bool(re.search(r"[\u0600-\u06FF]", ly))
     sl = full_style.lower()
     is_eg = has_ar or any(k in sl for k in ("egypt", "shaabi", "trap", "arabic", "mahragan", "maqam"))
@@ -336,7 +344,13 @@ def handler(event):
 
     with tempfile.TemporaryDirectory() as tmpdir:
         ref_path = ""
-        if ref_b64:
+        if ref_url:
+            ref_path = os.path.join(tmpdir, "ref.mp3")
+            print(f"[DODO REMIX] Downloading reference audio from URL...", flush=True)
+            req = urllib.request.Request(ref_url, headers={"User-Agent": "MRA-Dodo-Worker/1.0"})
+            with urllib.request.urlopen(req, timeout=45) as resp, open(ref_path, "wb") as f:
+                f.write(resp.read())
+        elif ref_b64:
             ref_path = os.path.join(tmpdir, "ref.mp3")
             with open(ref_path, "wb") as f:
                 f.write(base64.b64decode(ref_b64))
@@ -356,7 +370,13 @@ def handler(event):
         )
         if ref_path:
             pkw["src_audio"] = ref_path
-            pkw["audio_cover_strength"] = max(0.3, min(0.95, cover_strength))
+            # Workaround upstream ACE-Step SFT CFG bug: audio_cover_strength < 1.0 with guidance_scale > 1.0
+            # doubles non_cover_context_latents twice (batch 4 vs 2) at switch_step. Keep audio_cover_strength=1.0
+            # and map user slider to cover_noise_strength when supported so remixing never crashes mid-diffusion!
+            pkw["audio_cover_strength"] = 1.0
+            gen_fields = getattr(GenerationParams, "__dataclass_fields__", {})
+            if "cover_noise_strength" in gen_fields:
+                pkw["cover_noise_strength"] = round(max(0.05, min(0.85, 1.0 - cover_strength)), 2)
 
         out_dir = os.path.join(tmpdir, "out")
         os.makedirs(out_dir, exist_ok=True)
@@ -378,7 +398,7 @@ def handler(event):
 
         target_voice = ""
         if vocal_type != "instrumental" and not is_duet:
-            target_voice = _resolve_studio_voice(studio_voice, voice_ref_b64, tmpdir)
+            target_voice = _resolve_studio_voice(studio_voice, voice_ref_b64, tmpdir, voice_ref_url)
 
         # Keep RunPod JSON response strictly under 20MB when returning 2 tracks
         eff_bitrate = bitrate
