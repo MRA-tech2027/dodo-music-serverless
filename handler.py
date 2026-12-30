@@ -380,12 +380,12 @@ def handler(event):
         if vocal_type != "instrumental" and not is_duet:
             target_voice = _resolve_studio_voice(studio_voice, voice_ref_b64, tmpdir)
 
-        # Keep RunPod JSON response safely under 20MB when returning 2 long tracks
+        # Keep RunPod JSON response strictly under 20MB when returning 2 tracks
         eff_bitrate = bitrate
         if len(wavs) > 1 and bitrate == "320k":
-            if duration_sec > 240:
+            if duration_sec > 210:
                 eff_bitrate = "192k"
-            elif duration_sec > 180:
+            elif duration_sec > 150:
                 eff_bitrate = "256k"
 
         filt = (
@@ -416,14 +416,17 @@ def handler(event):
             )
             tracks_b64.append(base64.b64encode(Path(out_mp3).read_bytes()).decode("ascii"))
 
-        return {
-            "audio_b64": tracks_b64[0],
+        # Avoid duplicating tracks_b64[0] in audio_b64 when returning 2 tracks (keeps payload ~16MB < 20MB RunPod limit!)
+        res_payload = {
             "tracks_b64": tracks_b64,
             "count": len(tracks_b64),
             "content_type": "audio/mpeg",
             "lora_used": current_lora_mode,
             "studio_voice_applied": vc_applied_any,
         }
+        if len(tracks_b64) == 1:
+            res_payload["audio_b64"] = tracks_b64[0]
+        return res_payload
 
 
 if __name__ == "__main__":
