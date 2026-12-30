@@ -273,6 +273,32 @@ def _apply_human_voice_conversion(song_wav: str, target_voice_wav: str, tmpdir: 
         return song_wav
 
 
+def _prepare_clean_remix_source(ref_path: str, tmpdir: str) -> str:
+    """Strip old drums/percussion via Demucs (--two-stems=drums) so Remix never has double-drums clash."""
+    try:
+        torch.cuda.empty_cache()
+        sep_dir = os.path.join(tmpdir, "remix_demucs")
+        print("[DODO REMIX] Stripping old drums with Demucs (htdemucs --two-stems=drums)...", flush=True)
+        subprocess.run(
+            [
+                sys.executable, "-m", "demucs",
+                "-n", "htdemucs",
+                "--two-stems=drums",
+                "-d", "cuda",
+                "-o", sep_dir,
+                ref_path,
+            ],
+            check=True,
+        )
+        no_drums = glob.glob(os.path.join(sep_dir, "**", "no_drums.wav"), recursive=True)
+        if no_drums and os.path.exists(no_drums[0]):
+            print("[DODO REMIX] Clean drumless source ready (vocals + melody only)!", flush=True)
+            return no_drums[0]
+    except Exception as e:
+        print(f"[DODO REMIX] Drum-strip fallback to original audio: {e}", flush=True)
+    return ref_path
+
+
 def handler(event):
     _init_models()
     inp = event.get("input", {})
@@ -297,6 +323,7 @@ def handler(event):
     has_ar = bool(re.search(r"[\u0600-\u06FF]", ly))
     sl = full_style.lower()
     is_eg = has_ar or any(k in sl for k in ("egypt", "shaabi", "trap", "arabic", "mahragan", "maqam"))
+    is_electronic_club = any(k in sl for k in ("afro-house", "house", "club", "edm", "techno", "lo-fi", "lofi", "synthwave"))
     is_duet = "duet" in sl
     is_female = ("female" in sl) and not is_duet
     # Separate street Mizmar/Moled Mahraganat (mahraganat_lora) from clean commercial Pop-Trap/Shaabi (final_lora)
@@ -305,7 +332,10 @@ def handler(event):
         "مهرجان", "مزمار", "مولد", "كابونجا", "مرشدي", "شيبسي", "اورج"
     ))
 
-    if is_eg:
+    if is_electronic_club and not wants_mahraganat:
+        # Pure Club / Afro-House / Lo-Fi production without Shaabi LoRA fighting the genre
+        _ensure_lora("none", 0.0)
+    elif is_eg:
         if is_female:
             _ensure_lora("female_lora", 0.85)
             clean_style = re.sub(r"\b(male|man|rapper)\b", "", full_style, flags=re.I)
@@ -369,14 +399,15 @@ def handler(event):
             use_cot_language=False,
         )
         if ref_path:
-            pkw["src_audio"] = ref_path
-            # Workaround upstream ACE-Step SFT CFG bug: audio_cover_strength < 1.0 with guidance_scale > 1.0
-            # doubles non_cover_context_latents twice (batch 4 vs 2) at switch_step. Keep audio_cover_strength=1.0
-            # and map user slider to cover_noise_strength when supported so remixing never crashes mid-diffusion!
+            # Strip old drums first so the remixed beat never clashes with original percussion!
+            clean_ref = _prepare_clean_remix_source(ref_path, tmpdir)
+            pkw["src_audio"] = clean_ref
+            # Workaround upstream ACE-Step SFT CFG bug: keep audio_cover_strength=1.0
+            # and map user slider to cover_noise_strength (0.0=fresh remix, 0.4=closer to original)
             pkw["audio_cover_strength"] = 1.0
             gen_fields = getattr(GenerationParams, "__dataclass_fields__", {})
             if "cover_noise_strength" in gen_fields:
-                pkw["cover_noise_strength"] = round(max(0.05, min(0.85, 1.0 - cover_strength)), 2)
+                pkw["cover_noise_strength"] = round(max(0.0, min(0.55, (cover_strength - 0.3) * 0.7)), 2)
 
         out_dir = os.path.join(tmpdir, "out")
         os.makedirs(out_dir, exist_ok=True)
