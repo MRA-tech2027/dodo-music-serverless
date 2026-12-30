@@ -28,6 +28,7 @@ sys.dont_write_bytecode = True
 shutil.copy2 = shutil.copyfile
 shutil.copystat = lambda *a, **kw: None
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import runpod
 import torch
 
@@ -114,14 +115,17 @@ def _init_models():
     if dit is not None and llm is not None:
         return
     _ensure_loras_downloaded()
-    dit = AceStepHandler()
-    msg, ok = dit.initialize_service(project_root=DATA_ROOT, config_path="acestep-v15-sft", device="cuda", offload_to_cpu=False)
-    if not ok:
-        raise RuntimeError(f"DiT init failed: {msg}")
+    # Load 4B LM FIRST while GPU has full 22+ GB free (avoids FP32->BF16 22.1GB peak OOM on 22GB 4090s!)
     llm = LLMHandler()
     msg2, ok2 = llm.initialize(checkpoint_dir=CKPT, lm_model_path="acestep-5Hz-lm-4B", backend="pt", device="cuda", offload_to_cpu=False)
     if not ok2:
         raise RuntimeError(f"LM 4B init failed: {msg2}")
+    torch.cuda.empty_cache()
+    dit = AceStepHandler()
+    msg, ok = dit.initialize_service(project_root=DATA_ROOT, config_path="acestep-v15-sft", device="cuda", offload_to_cpu=False)
+    if not ok:
+        raise RuntimeError(f"DiT init failed: {msg}")
+    torch.cuda.empty_cache()
     _ensure_lora("final_lora", 0.85)
     print("=== DODO MODEL V1 SERVERLESS WORKER READY ===", flush=True)
 
