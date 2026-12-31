@@ -594,23 +594,22 @@ def handler(event):
                 final_wav = converted
 
             out_mp3 = os.path.join(tmpdir, f"mastered_{idx}.mp3")
+            # Keep long remixes/songs comfortably under RunPod's 20MB JSON response limit
+            mp3_br = "192k" if (duration_sec > 140 or has_ref_audio) else eff_bitrate
             subprocess.run(
-                ["ffmpeg", "-y", "-v", "error", "-i", final_wav, "-af", filt, "-ac", "2", "-ar", "48000", "-c:a", "libmp3lame", "-b:a", eff_bitrate, out_mp3],
+                ["ffmpeg", "-y", "-v", "error", "-i", final_wav, "-af", filt, "-ac", "2", "-ar", "48000", "-c:a", "libmp3lame", "-b:a", mp3_br, out_mp3],
                 check=True,
             )
             tracks_b64.append(base64.b64encode(Path(out_mp3).read_bytes()).decode("ascii"))
 
-        # Avoid duplicating tracks_b64[0] in audio_b64 when returning 2 tracks (keeps payload ~16MB < 20MB RunPod limit!)
-        res_payload = {
+        # Never duplicate tracks_b64[0] in audio_b64 (acestep.ts reads tracks_b64 first; avoids >20MB RunPod limit on 3-4min remixes!)
+        return {
             "tracks_b64": tracks_b64,
             "count": len(tracks_b64),
             "content_type": "audio/mpeg",
             "lora_used": current_lora_mode,
             "studio_voice_applied": vc_applied_any,
         }
-        if len(tracks_b64) == 1:
-            res_payload["audio_b64"] = tracks_b64[0]
-        return res_payload
 
 
 if __name__ == "__main__":
