@@ -303,6 +303,7 @@ def _prepare_remix_stems(ref_path: str, tmpdir: str):
 
         voc_wav, bass_wav, other_wav = voc_l[0], bass_l[0], other_l[0]
         no_drums_wav = os.path.join(tmpdir, "no_drums.wav")
+        bass_other_wav = os.path.join(tmpdir, "bass_other.wav")
         subprocess.run(
             [
                 "ffmpeg", "-y", "-v", "error",
@@ -313,15 +314,26 @@ def _prepare_remix_stems(ref_path: str, tmpdir: str):
             ],
             check=True,
         )
+        # Pure harmonic bed (NO old singer vocals, NO old drums) for remixes with NEW lyrics
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-i", bass_wav, "-i", other_wav,
+                "-filter_complex", "[0:a][1:a]amix=inputs=2:duration=longest:normalize=0[out]",
+                "-map", "[out]", "-ar", "44100", "-ac", "2",
+                bass_other_wav,
+            ],
+            check=True,
+        )
         # Check if original song actually contains singing vocals (RMS > 0.008 ~ -42dB)
         data, _ = sf.read(voc_wav, dtype="float32")
         rms = float(np.sqrt(np.mean(np.square(data)))) if data.size else 0.0
         has_voc = rms > 0.008
         print(f"[DODO DJ REMIX] Stems ready! vocals_rms={rms:.4f} (has_vocals={has_voc})", flush=True)
-        return no_drums_wav, (voc_wav if has_voc else "")
+        return no_drums_wav, bass_other_wav, (voc_wav if has_voc else "")
     except Exception as e:
         print(f"[DODO DJ REMIX] Stem separation fallback to original audio: {e}", flush=True)
-        return ref_path, ""
+        return ref_path, ref_path, ""
 
 
 def _mix_dj_remix_vocals(remix_bed_wav: str, orig_vocals_wav: str, tmpdir: str) -> str:
@@ -437,12 +449,23 @@ def handler(event):
     batch_size = max(1, min(2, int(inp.get("batch_size", 1))))
 
     has_ref_audio = bool(ref_url or ref_b64)
-    full_style = f"{style}, {vocal_type} vocals" if vocal_type != "instrumental" else f"{style}, instrumental"
-    ly = "[Instrumental]" if vocal_type == "instrumental" else (lyrics.strip() if lyrics.strip() else ("" if has_ref_audio else "[Verse]\nDodo Model v1"))
+    # Strip zero-width chars and any "Exclude:" / "Negative:" block BEFORE LoRA routing or sending to ACE-Step!
+    # (ACE-Step treats every word in caption as a POSITIVE instruction, so "Exclude: Mahraganat, rap" previously
+    # triggered mahraganat_lora AND injected rap/mahraganat into romantic songs!)
+    raw_style = re.sub(r"[\u200b-\u200f\ufeff]", "", str(style or "")).strip()
+    clean_pos_style = re.split(r"(?i)\b(?:exclude|negative(?:\s+prompt)?|avoid|no\s+style)\s*[:：]|بدون\s*[:：]", raw_style, maxsplit=1)[0].strip(" ,\n\r\t")
+    if not clean_pos_style:
+        clean_pos_style = "Egyptian Arabic Pop"
+    full_style = f"{clean_pos_style}, {vocal_type} vocals" if vocal_type != "instrumental" else f"{clean_pos_style}, instrumental"
+
+    clean_lyrics = re.sub(r"[\u200b-\u200f\ufeff]", "", str(lyrics or "")).strip()
+    # Remove [End] tag which can cause trailing garble
+    clean_lyrics = re.sub(r"(?i)\[\s*end\s*\]", "", clean_lyrics).strip()
+    ly = "[Instrumental]" if vocal_type == "instrumental" else (clean_lyrics if clean_lyrics else ("" if has_ref_audio else "[Verse]\nDodo Model v1"))
     has_ar = bool(re.search(r"[\u0600-\u06FF]", ly))
     sl = full_style.lower()
-    is_eg = has_ar or any(k in sl for k in ("egypt", "shaabi", "trap", "arabic", "mahragan", "maqam"))
-    is_electronic_club = any(k in sl for k in ("afro-house", "house", "club", "edm", "techno", "lo-fi", "lofi", "synthwave"))
+    is_eg = has_ar or any(k in sl for k in ("egypt", "shaabi", "trap", "arabic", "mahragan", "maqam", "oriental"))
+    is_electronic_club = any(k in sl for k in ("afro-house", "house", "edm", "techno", "synthwave")) and not any(k in sl for k in ("arabic", "oriental", "egypt", "oud", "violin", "maqam"))
     is_duet = "duet" in sl
     is_female = ("female" in sl) and not is_duet
     # Separate street Mizmar/Moled Mahraganat (mahraganat_lora) from clean commercial Pop-Trap/Shaabi (final_lora)
@@ -520,20 +543,33 @@ def handler(event):
         orig_vocals_wav = ""
         dj_vocal_lock = False
         if ref_path:
-            # Separate 4 stems: strip old drums so new beat never clashes, and keep original vocals for DJ Remix!
-            clean_ref, orig_vocals_wav = _prepare_remix_stems(ref_path, tmpdir)
-            pkw["src_audio"] = clean_ref
+            # Separate 4 stems:
+            # - no_drums_wav (vocals+bass+other) for DJ Vocal-Lock remix (keeps original singer)
+            # - bass_other_wav (pure harmony, NO old singer, NO old drums) when user writes NEW lyrics!
+            no_drums_wav, bass_other_wav, orig_vocals_wav = _prepare_remix_stems(ref_path, tmpdir)
+            has_new_lyrics = bool(clean_lyrics) and vocal_type != "instrumental"
+            if has_new_lyrics:
+                # Feed pure harmonic bed WITHOUT old singer's voice so new Arabic vocals never clash or sound robotic!
+                pkw["src_audio"] = bass_other_wav
+                print("[DODO REMIX] New lyrics provided -> using vocal-free harmonic bed (bass+other) for clean Arabic singing!", flush=True)
+            else:
+                pkw["src_audio"] = no_drums_wav
+
             # Workaround upstream ACE-Step SFT CFG bug: keep audio_cover_strength=1.0
             # and map user slider to cover_noise_strength (0.0=fresh remix, 0.4=closer to original)
             pkw["audio_cover_strength"] = 1.0
             gen_fields = getattr(GenerationParams, "__dataclass_fields__", {})
             if "cover_noise_strength" in gen_fields:
-                pkw["cover_noise_strength"] = round(max(0.0, min(0.55, (cover_strength - 0.3) * 0.7)), 2)
+                if has_new_lyrics:
+                    # Keep noise strength low so new singer sings new lyrics naturally without vocoder distortion
+                    pkw["cover_noise_strength"] = round(max(0.0, min(0.20, (cover_strength - 0.35) * 0.4)), 2)
+                else:
+                    pkw["cover_noise_strength"] = round(max(0.0, min(0.55, (cover_strength - 0.3) * 0.7)), 2)
 
             # DJ Vocal-Lock Mode: when user uploads a full song with vocals & leaves lyrics empty (not instrumental),
             # generate a 100% pure instrumental new arrangement locked to the original song, then overlay the
             # crystal-clear original singer's vocals on top!
-            if orig_vocals_wav and vocal_type != "instrumental" and not lyrics.strip():
+            if orig_vocals_wav and vocal_type != "instrumental" and not clean_lyrics:
                 dj_vocal_lock = True
                 pkw["lyrics"] = "[Instrumental]"
                 pkw["caption"] = f"{full_style}, pure instrumental beat and new arrangement, no vocals, no singing"
