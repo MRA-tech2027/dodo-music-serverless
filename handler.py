@@ -459,8 +459,23 @@ def handler(event):
     full_style = f"{clean_pos_style}, {vocal_type} vocals" if vocal_type != "instrumental" else f"{clean_pos_style}, instrumental"
 
     clean_lyrics = re.sub(r"[\u200b-\u200f\ufeff]", "", str(lyrics or "")).strip()
-    # Remove [End] tag which can cause trailing garble
-    clean_lyrics = re.sub(r"(?i)\[\s*end\s*\]", "", clean_lyrics).strip()
+    # Remove [End] tag and non-structural descriptive bracket lines (e.g. [soft oud pluck, subtle riser...])
+    # that confuse the DiT vocal aligner in cover/remix mode; keep standard section tags!
+    _struct_re = re.compile(
+        r"^\[\s*(?:intro|verse|pre-?chorus|chorus|hook|bridge|outro|drop|break|solo|instrumental|mawwal|refrain)\b",
+        re.I,
+    )
+    cleaned_lines = []
+    for _ln in clean_lyrics.splitlines():
+        _s = _ln.strip()
+        if not _s:
+            continue
+        if re.match(r"^\[\s*end\s*\]$", _s, re.I):
+            continue
+        if _s.startswith("[") and _s.endswith("]") and not _struct_re.match(_s):
+            continue
+        cleaned_lines.append(_s)
+    clean_lyrics = "\n".join(cleaned_lines).strip()
     ly = "[Instrumental]" if vocal_type == "instrumental" else (clean_lyrics if clean_lyrics else ("" if has_ref_audio else "[Verse]\nDodo Model v1"))
     has_ar = bool(re.search(r"[\u0600-\u06FF]", ly))
     sl = full_style.lower()
@@ -474,23 +489,25 @@ def handler(event):
         "مهرجان", "مزمار", "مولد", "كابونجا", "مرشدي", "شيبسي", "اورج"
     ))
 
+    # In cover/remix mode, use gentler LoRA scale (0.60) so LoRA enhances Egyptian vocals without fighting reference latents
+    _eg_scale = 0.60 if has_ref_audio else 0.85
     if is_electronic_club and not wants_mahraganat:
         # Pure Club / Afro-House / Lo-Fi production without Shaabi LoRA fighting the genre
         _ensure_lora("none", 0.0)
     elif is_eg:
         if is_female:
-            _ensure_lora("female_lora", 0.85)
+            _ensure_lora("female_lora", _eg_scale)
             clean_style = re.sub(r"\b(male|man|rapper)\b", "", full_style, flags=re.I)
             clean_style = re.sub(r"\s*,\s*,+", ", ", clean_style).strip(" ,")
             full_style = f"solo female woman singer, clear high-pitched soprano feminine vocals, NO male voice, egyptian_female_shaabi, {clean_style}"
             ly = re.sub(r"\[(Intro|Verse\s*\d*|Pre-Chorus|Chorus|Bridge|Outro)\]", r"[\1 - Female Vocal]", ly, flags=re.I)
         elif is_duet:
             if wants_mahraganat:
-                _ensure_lora("mahraganat_lora", 0.60)
+                _ensure_lora("mahraganat_lora", 0.55 if has_ref_audio else 0.60)
                 clean_style = re.sub(r"egyptian_shaabi_trap\s*,?\s*", "", full_style, flags=re.I)
                 full_style = f"egyptian_mahraganat_2026, energetic vocal duet between female woman singer and male mahraganat singer, alternating woman and man vocals, {clean_style}"
             else:
-                _ensure_lora("female_lora", 0.85)
+                _ensure_lora("female_lora", _eg_scale)
                 full_style = f"vocal duet between female soprano woman singer and male singer, alternating woman and man vocals, egyptian_female_shaabi, {full_style}"
             sec_idx = [0]
             def _tag_duet(m):
@@ -502,15 +519,15 @@ def handler(event):
                 return f"[{sec} - {role}]"
             ly = re.sub(r"\[(Intro|Verse\s*\d*|Pre-Chorus|Chorus|Bridge|Outro)\]", _tag_duet, ly, flags=re.I)
         elif wants_mahraganat:
-            _ensure_lora("mahraganat_lora", 0.60)
+            _ensure_lora("mahraganat_lora", 0.55 if has_ref_audio else 0.60)
             full_style = re.sub(r"egyptian_shaabi_trap\s*,?\s*", "", full_style, flags=re.I)
             if "egyptian_mahraganat_2026" not in full_style.lower():
                 full_style = f"egyptian_mahraganat_2026, {full_style}"
-        elif any(k in sl for k in ("maqam", "tarab", "oud", "hijaz", "rast", "saba", "bayati", "kurd", "مقام", "طرب", "عود", "موال", "رسمي", "كلاسيك")):
-            _ensure_lora("maqamat_lora", 0.85)
+        elif any(k in sl for k in ("maqam", "tarab", "hijaz", "rast", "saba", "bayati", "kurd", "مقام", "طرب", "موال", "رسمي", "كلاسيك")):
+            _ensure_lora("maqamat_lora", _eg_scale)
         else:
-            # Clean commercial Egyptian Pop, Trap, Shaabi Anthem -> final_lora (0.85) for crystal-clear Arabic pronunciation
-            _ensure_lora("final_lora", 0.85)
+            # Clean commercial Egyptian Pop, Trap, Shaabi, Oriental Remix -> final_lora for crystal-clear Arabic pronunciation
+            _ensure_lora("final_lora", _eg_scale)
     else:
         _ensure_lora("none", 0.0)
 
@@ -543,37 +560,41 @@ def handler(event):
         orig_vocals_wav = ""
         dj_vocal_lock = False
         if ref_path:
-            # Separate 4 stems:
-            # - no_drums_wav (vocals+bass+other) for DJ Vocal-Lock remix (keeps original singer)
-            # - bass_other_wav (pure harmony, NO old singer, NO old drums) when user writes NEW lyrics!
-            no_drums_wav, bass_other_wav, orig_vocals_wav = _prepare_remix_stems(ref_path, tmpdir)
             has_new_lyrics = bool(clean_lyrics) and vocal_type != "instrumental"
-            if has_new_lyrics:
-                # Feed pure harmonic bed WITHOUT old singer's voice so new Arabic vocals never clash or sound robotic!
-                pkw["src_audio"] = bass_other_wav
-                print("[DODO REMIX] New lyrics provided -> using vocal-free harmonic bed (bass+other) for clean Arabic singing!", flush=True)
-            else:
-                pkw["src_audio"] = no_drums_wav
-
-            # Workaround upstream ACE-Step SFT CFG bug: keep audio_cover_strength=1.0
-            # and map user slider to cover_noise_strength (0.0=fresh remix, 0.4=closer to original)
-            pkw["audio_cover_strength"] = 1.0
             gen_fields = getattr(GenerationParams, "__dataclass_fields__", {})
-            if "cover_noise_strength" in gen_fields:
-                if has_new_lyrics:
-                    # Keep noise strength low so new singer sings new lyrics naturally without vocoder distortion
-                    pkw["cover_noise_strength"] = round(max(0.0, min(0.20, (cover_strength - 0.35) * 0.4)), 2)
-                else:
-                    pkw["cover_noise_strength"] = round(max(0.0, min(0.55, (cover_strength - 0.3) * 0.7)), 2)
+            # Lower CFG slightly in cover mode (6.5 vs 8.0) to eliminate vocal stuttering & distortion
+            pkw["guidance_scale"] = 6.5
 
-            # DJ Vocal-Lock Mode: when user uploads a full song with vocals & leaves lyrics empty (not instrumental),
-            # generate a 100% pure instrumental new arrangement locked to the original song, then overlay the
-            # crystal-clear original singer's vocals on top!
-            if orig_vocals_wav and vocal_type != "instrumental" and not clean_lyrics:
-                dj_vocal_lock = True
-                pkw["lyrics"] = "[Instrumental]"
-                pkw["caption"] = f"{full_style}, pure instrumental beat and new arrangement, no vocals, no singing"
-                print("[DODO DJ REMIX] DJ Vocal-Lock active: generating pure instrumental remix bed for original singer!", flush=True)
+            if has_new_lyrics:
+                # NEW LYRICS REMIX:
+                # Feed the FULL original song (NOT a hollow Demucs stem!) so ACE-Step's 5Hz semantic encoder
+                # gets the real beat, groove, and melody contour, AND use moderate audio_cover_strength (0.35-0.55)
+                # so the first ~45% of denoising steps capture the original vibe and the remaining ~55% cleanly
+                # render the NEW Arabic lyrics and NEW instruments with ZERO stuttering or old-singer clash!
+                pkw["src_audio"] = ref_path
+                eff_cover = round(max(0.30, min(0.55, cover_strength * 0.78)), 2)
+                pkw["audio_cover_strength"] = eff_cover
+                if "cover_noise_strength" in gen_fields:
+                    pkw["cover_noise_strength"] = 0.0
+                print(f"[DODO REMIX] New-lyrics remix: full ref_path + audio_cover_strength={eff_cover}, guidance_scale=6.5", flush=True)
+            else:
+                # DJ VOCAL-LOCK REMIX (no new lyrics) or INSTRUMENTAL REMIX:
+                # Separate 4 stems: strip old drums so new beat never clashes, and keep original vocals for DJ Remix!
+                no_drums_wav, _bass_other_wav, orig_vocals_wav = _prepare_remix_stems(ref_path, tmpdir)
+                pkw["src_audio"] = no_drums_wav
+                eff_cover = round(max(0.45, min(0.75, cover_strength)), 2)
+                pkw["audio_cover_strength"] = eff_cover
+                if "cover_noise_strength" in gen_fields:
+                    pkw["cover_noise_strength"] = round(max(0.0, min(0.35, (cover_strength - 0.35) * 0.5)), 2)
+
+                # DJ Vocal-Lock Mode: when user uploads a full song with vocals & leaves lyrics empty (not instrumental),
+                # generate a 100% pure instrumental new arrangement locked to the original song, then overlay the
+                # crystal-clear original singer's vocals on top!
+                if orig_vocals_wav and vocal_type != "instrumental":
+                    dj_vocal_lock = True
+                    pkw["lyrics"] = "[Instrumental]"
+                    pkw["caption"] = f"{full_style}, pure instrumental beat and new arrangement, no vocals, no singing"
+                    print(f"[DODO DJ REMIX] DJ Vocal-Lock active (cover_strength={eff_cover}): generating pure instrumental remix bed for original singer!", flush=True)
 
         out_dir = os.path.join(tmpdir, "out")
         os.makedirs(out_dir, exist_ok=True)
