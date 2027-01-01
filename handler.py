@@ -598,12 +598,23 @@ def handler(event):
 
         out_dir = os.path.join(tmpdir, "out")
         os.makedirs(out_dir, exist_ok=True)
-        try:
-            res = generate_music(dit, llm, GenerationParams(**pkw), GenerationConfig(batch_size=batch_size, audio_format="wav"), save_dir=out_dir)
-            wavs = sorted(glob.glob(os.path.join(out_dir, "**", "*.wav"), recursive=True))
-        except torch.cuda.OutOfMemoryError:
-            print("[DODO BATCH] OOM on batch_size=2, falling back to 2x sequential batch_size=1 on same worker...", flush=True)
-            torch.cuda.empty_cache()
+        wavs = []
+        # In cover/remix mode (src_audio), ACE-Step SFT with batch_size>1 + CFG can mismatch context_latents (8 vs 4),
+        # so run sequential batch_size=1 when ref_path is active (or on any batch tensor mismatch / OOM).
+        run_sequential = bool(ref_path) and batch_size > 1
+        if not run_sequential:
+            try:
+                res = generate_music(dit, llm, GenerationParams(**pkw), GenerationConfig(batch_size=batch_size, audio_format="wav"), save_dir=out_dir)
+                wavs = sorted(glob.glob(os.path.join(out_dir, "**", "*.wav"), recursive=True))
+                if not wavs and batch_size > 1 and "Sizes of tensors must match" in str(res):
+                    print("[DODO BATCH] Tensor batch mismatch detected, retrying sequentially with batch_size=1...", flush=True)
+                    run_sequential = True
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as batch_err:
+                print(f"[DODO BATCH] Batch error ({batch_err}), falling back to sequential batch_size=1...", flush=True)
+                torch.cuda.empty_cache()
+                run_sequential = True
+
+        if run_sequential:
             wavs = []
             for seq_i in range(batch_size):
                 seq_dir = os.path.join(out_dir, f"seq_{seq_i}")
