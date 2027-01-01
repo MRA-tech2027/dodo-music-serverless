@@ -151,11 +151,43 @@ def _patch_decoder_batch_guard():
         print(f"[DODO] Decoder guard note: {e}", flush=True)
 
 
+def _patch_acestep_non_cover_bug():
+    """
+    Fix upstream ACE-Step 1.5 SFT bug in modeling_acestep_v15_base.py where `audio_cover_strength < 1.0`
+    repeatedly doubles `encoder_hidden_states_non_cover` on every denoising step >= cover_steps (1->2->4->...->512 -> OOM!).
+    """
+    search_roots = ["/workspace/hf_cache", CKPT, CODE_ROOT]
+    patched_any = 0
+    for root in search_roots:
+        if not os.path.exists(root):
+            continue
+        for py_path in glob.glob(os.path.join(root, "**", "modeling_acestep_v15_base.py"), recursive=True):
+            try:
+                src = Path(py_path).read_text(encoding="utf-8")
+                if "mra_non_cover_guard" in src:
+                    continue
+                # Guard any `if do_cfg_guidance:` / `if do_classifier_free_guidance:` immediately before
+                # `encoder_hidden_states_non_cover = torch.cat(` so it only concatenates ONCE!
+                new_src, n = re.subn(
+                    r"(if\s+(do_cfg_guidance|do_classifier_free_guidance)\s*:)(\s*\n\s*encoder_hidden_states_non_cover\s*=\s*torch\.cat\()",
+                    r"if \2 and encoder_hidden_states_non_cover.shape[0] < encoder_hidden_states.shape[0]:  # mra_non_cover_guard\3",
+                    src,
+                )
+                if n > 0:
+                    Path(py_path).write_text(new_src, encoding="utf-8")
+                    patched_any += 1
+                    print(f"[DODO] Patched upstream non-cover CFG doubling bug ({n}x) in {py_path}", flush=True)
+            except Exception as e:
+                print(f"[DODO] Non-cover patch note for {py_path}: {e}", flush=True)
+    return patched_any
+
+
 def _init_models():
     global dit, llm
     if dit is not None and llm is not None:
         return
     _ensure_loras_downloaded()
+    _patch_acestep_non_cover_bug()
     # Load 4B LM FIRST while GPU has full 22+ GB free (avoids FP32->BF16 22.1GB peak OOM on 22GB 4090s!)
     llm = LLMHandler()
     msg2, ok2 = llm.initialize(checkpoint_dir=CKPT, lm_model_path="acestep-5Hz-lm-4B", backend="pt", device="cuda", offload_to_cpu=False)
@@ -605,29 +637,28 @@ def handler(event):
         if ref_path:
             has_new_lyrics = bool(clean_lyrics) and vocal_type != "instrumental"
             gen_fields = getattr(GenerationParams, "__dataclass_fields__", {})
-            # Lower CFG slightly in cover mode (6.5 vs 8.0) to eliminate vocal stuttering & distortion
-            pkw["guidance_scale"] = 6.5
+            pkw["guidance_scale"] = 7.0
+
+            # Always strip old drums via Demucs so the brand-new remix beat NEVER clashes with old drums!
+            no_drums_wav, _bass_other_wav, orig_vocals_wav = _prepare_remix_stems(ref_path, tmpdir)
+            pkw["src_audio"] = no_drums_wav
 
             if has_new_lyrics:
-                # NEW LYRICS REMIX:
-                # IMPORTANT: In acestep-v15-sft, audio_cover_strength < 1.0 triggers an upstream loop bug in
-                # modeling_acestep_v15_base.py:1899 that doubles encoder_hidden_states_non_cover on every step
-                # after cover_steps (1->2->4->...->512 -> OOM at step 31!).
-                # Keeping audio_cover_strength=1.0 completely bypasses that broken branch, while cover_noise_strength
-                # cleanly controls how closely the remix follows the original track vs new lyrics & instruments!
-                pkw["src_audio"] = ref_path
-                pkw["audio_cover_strength"] = 1.0
+                # NEW LYRICS REMIX (True ACE-Step Restyle):
+                # With the upstream non-cover CFG bug patched, audio_cover_strength ~ 0.35-0.50 lets the first ~40%
+                # of denoising steps capture the original melody/vibe, then cleanly switches to the new style & lyrics
+                # for the remaining ~60% — ZERO double-audio clash, ZERO distortion!
+                eff_cover = round(max(0.25, min(0.50, cover_strength * 0.82)), 2)
+                pkw["audio_cover_strength"] = eff_cover
                 if "cover_noise_strength" in gen_fields:
-                    pkw["cover_noise_strength"] = round(max(0.15, min(0.55, cover_strength * 0.7)), 2)
-                print(f"[DODO REMIX] New-lyrics remix: full ref_path + audio_cover_strength=1.0, cover_noise_strength={pkw.get('cover_noise_strength')}, guidance_scale=6.5", flush=True)
+                    pkw["cover_noise_strength"] = 0.0
+                print(f"[DODO REMIX] Clean restyle remix: no_drums_wav + audio_cover_strength={eff_cover}, cover_noise_strength=0.0, guidance_scale=7.0", flush=True)
             else:
                 # DJ VOCAL-LOCK REMIX (no new lyrics) or INSTRUMENTAL REMIX:
-                # Separate 4 stems: strip old drums so new beat never clashes, and keep original vocals for DJ Remix!
-                no_drums_wav, _bass_other_wav, orig_vocals_wav = _prepare_remix_stems(ref_path, tmpdir)
-                pkw["src_audio"] = no_drums_wav
-                pkw["audio_cover_strength"] = 1.0
+                eff_cover = round(max(0.40, min(0.65, cover_strength)), 2)
+                pkw["audio_cover_strength"] = eff_cover
                 if "cover_noise_strength" in gen_fields:
-                    pkw["cover_noise_strength"] = round(max(0.10, min(0.45, cover_strength * 0.55)), 2)
+                    pkw["cover_noise_strength"] = 0.0
 
                 # DJ Vocal-Lock Mode: when user uploads a full song with vocals & leaves lyrics empty (not instrumental),
                 # generate a 100% pure instrumental new arrangement locked to the original song, then overlay the
@@ -636,7 +667,7 @@ def handler(event):
                     dj_vocal_lock = True
                     pkw["lyrics"] = "[Instrumental]"
                     pkw["caption"] = f"{full_style}, pure instrumental beat and new arrangement, no vocals, no singing"
-                    print(f"[DODO DJ REMIX] DJ Vocal-Lock active (cover_strength={eff_cover}): generating pure instrumental remix bed for original singer!", flush=True)
+                    print(f"[DODO DJ REMIX] DJ Vocal-Lock active (audio_cover_strength={eff_cover}): generating pure instrumental remix bed for original singer!", flush=True)
 
         out_dir = os.path.join(tmpdir, "out")
         os.makedirs(out_dir, exist_ok=True)
