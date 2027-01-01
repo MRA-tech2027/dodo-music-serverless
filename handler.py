@@ -610,25 +610,24 @@ def handler(event):
 
             if has_new_lyrics:
                 # NEW LYRICS REMIX:
-                # Feed the FULL original song (NOT a hollow Demucs stem!) so ACE-Step's 5Hz semantic encoder
-                # gets the real beat, groove, and melody contour, AND use moderate audio_cover_strength (0.35-0.55)
-                # so the first ~45% of denoising steps capture the original vibe and the remaining ~55% cleanly
-                # render the NEW Arabic lyrics and NEW instruments with ZERO stuttering or old-singer clash!
+                # IMPORTANT: In acestep-v15-sft, audio_cover_strength < 1.0 triggers an upstream loop bug in
+                # modeling_acestep_v15_base.py:1899 that doubles encoder_hidden_states_non_cover on every step
+                # after cover_steps (1->2->4->...->512 -> OOM at step 31!).
+                # Keeping audio_cover_strength=1.0 completely bypasses that broken branch, while cover_noise_strength
+                # cleanly controls how closely the remix follows the original track vs new lyrics & instruments!
                 pkw["src_audio"] = ref_path
-                eff_cover = round(max(0.30, min(0.55, cover_strength * 0.78)), 2)
-                pkw["audio_cover_strength"] = eff_cover
+                pkw["audio_cover_strength"] = 1.0
                 if "cover_noise_strength" in gen_fields:
-                    pkw["cover_noise_strength"] = 0.0
-                print(f"[DODO REMIX] New-lyrics remix: full ref_path + audio_cover_strength={eff_cover}, guidance_scale=6.5", flush=True)
+                    pkw["cover_noise_strength"] = round(max(0.15, min(0.55, cover_strength * 0.7)), 2)
+                print(f"[DODO REMIX] New-lyrics remix: full ref_path + audio_cover_strength=1.0, cover_noise_strength={pkw.get('cover_noise_strength')}, guidance_scale=6.5", flush=True)
             else:
                 # DJ VOCAL-LOCK REMIX (no new lyrics) or INSTRUMENTAL REMIX:
                 # Separate 4 stems: strip old drums so new beat never clashes, and keep original vocals for DJ Remix!
                 no_drums_wav, _bass_other_wav, orig_vocals_wav = _prepare_remix_stems(ref_path, tmpdir)
                 pkw["src_audio"] = no_drums_wav
-                eff_cover = round(max(0.45, min(0.75, cover_strength)), 2)
-                pkw["audio_cover_strength"] = eff_cover
+                pkw["audio_cover_strength"] = 1.0
                 if "cover_noise_strength" in gen_fields:
-                    pkw["cover_noise_strength"] = round(max(0.0, min(0.35, (cover_strength - 0.35) * 0.5)), 2)
+                    pkw["cover_noise_strength"] = round(max(0.10, min(0.45, cover_strength * 0.55)), 2)
 
                 # DJ Vocal-Lock Mode: when user uploads a full song with vocals & leaves lyrics empty (not instrumental),
                 # generate a 100% pure instrumental new arrangement locked to the original song, then overlay the
