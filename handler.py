@@ -1,672 +1,1143 @@
-"""
-Dodo Model v1 — RunPod Serverless Worker (4-LoRA Egyptian Music Engine + Demucs + Seed-VC 44.1kHz Human Vocals)
-- Cold-starts from RunPod Global Volume (/runpod-volume/ACE-Step-1.5) for checkpoints & 4 Egyptian LoRAs
-- Supports all 4 specialized Egyptian LoRAs with clean unload/reload switching:
-    1. mahraganat_lora (151-track Mahraganat 2026 + Mizmar + Maqamat)
-    2. final_lora      (100% human-verified Egyptian Pop/Vocal pronunciation)
-    3. female_lora     (Egyptian Female & Duet)
-    4. maqamat_lora    (Classical Arabic Maqamat: Rast / Hijaz / Saba)
-- Optional 99% Human Studio Vocal Conversion (Demucs htdemucs -> Seed-VC Singing 44.1kHz F0/RMVPE -> Studio Mix)
-- Applies Golden Studio Mastering EQ (-11 LUFS, 320k/128k MP3) and returns base64 MP3
-- Zero idle cost when no users are generating!
-"""
+import asyncio
 import base64
-import glob
+import gc
+import io
+import json
 import os
+import random
 import re
 import shutil
 import subprocess
-import sys
-import tarfile
 import tempfile
-import traceback
 import urllib.request
 from pathlib import Path
 
-# RunPod Global Volume (/runpod-volume) is object-backed and forbids chmod/utime/copystat
-sys.dont_write_bytecode = True
-shutil.copy2 = shutil.copyfile
-shutil.copystat = lambda *a, **kw: None
-
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+import numpy as np
 import runpod
 import torch
+from PIL import Image, ImageOps
+from diffusers import FluxPipeline, WanImageToVideoPipeline, WanPipeline
+from diffusers.utils import export_to_video
 
-# Always import ACE-Step Python code from fast local container SSD (/workspace/ACE-Step-1.5)
-# and load heavy checkpoints + LoRAs from RunPod Global Volume (/runpod-volume/ACE-Step-1.5)
-CODE_ROOT = os.environ.get("ACESTEP_ROOT", "/workspace/ACE-Step-1.5")
-SEED_VC_ROOT = os.environ.get("SEED_VC_ROOT", "/workspace/seed-vc")
-DATA_ROOT = "/runpod-volume/ACE-Step-1.5" if os.path.exists("/runpod-volume/ACE-Step-1.5/checkpoints") else CODE_ROOT
-CKPT = os.path.join(DATA_ROOT, "checkpoints")
-LORA_ROOT = os.path.join(DATA_ROOT, "lora_output_egypt")
-LORA_BACKUP_URL = os.environ.get("DODO_LORA_BACKUP_URL", "https://audio.mra-tech.shop/_backups/dodo_v1_loras_backup.tar.gz")
-STUDIO_VOICE_BASE_URL = os.environ.get("DODO_STUDIO_VOICES_URL", "https://audio.mra-tech.shop/_studio_voices")
-STUDIO_VOICE_CACHE = "/tmp/studio_voices"
+VOL_ROOT = "/runpod-volume/dodo-video"
+FLUX_DIR = f"{VOL_ROOT}/FLUX.1-schnell"
+FLUX_REALISM_DIR = f"{VOL_ROOT}/flux-ultrarealism-lora"
+WAN_DIR = f"{VOL_ROOT}/Wan2.2-TI2V-5B-Diffusers"
+WAN14B_DIR = f"{VOL_ROOT}/Wan2.2-I2V-A14B-NF4"
+WAN14B_I2V_DIR = f"{VOL_ROOT}/Wan2.2-I2V-A14B-bnb-nf4"
+WAN14B_LORA_DIR = f"{VOL_ROOT}/Wan2.2-Distill-Loras"
+LATENTSYNC_ROOT = "/workspace/LatentSync"
+LATENTSYNC_CKPT = f"{VOL_ROOT}/LatentSync-1.5"
+MMAUDIO_ROOT = "/workspace/MMAudio"
+MMAUDIO_WEIGHTS = f"{VOL_ROOT}/mmaudio-weights"
+WHISPER_DIR = f"{VOL_ROOT}/whisper-cache"
+QWEN_DIR = f"{VOL_ROOT}/Qwen2.5-3B-Instruct"
+VOICETUT_DIR = f"{VOL_ROOT}/VoiceTut-TTS"
 
-sys.path.insert(0, CODE_ROOT)
+# Keep only one heavy pipeline resident at a time so 22GB RTX 4090 NEVER hits OOM
+_active_name = None
+_active_pipe = None
 
-from acestep.handler import AceStepHandler
-from acestep.llm_inference import LLMHandler
-from acestep.inference import GenerationParams, GenerationConfig, generate_music
+ASPECT_IMG = {
+    "9:16": (768, 1344),
+    "16:9": (1344, 768),
+    "1:1": (1024, 1024),
+}
 
-# Never attempt to overwrite model .py files or re-download unused turbo/1.7B models on 20GB NVMe
-AceStepHandler._sync_model_code_if_needed = lambda self, *a, **kw: None
-for _mod_name in (
-    "acestep.model_downloader",
-    "acestep.core.generation.handler.init_service_downloads",
-    "acestep.core.generation.handler.init_service_orchestrator",
-):
-    try:
-        import importlib
-        _m = importlib.import_module(_mod_name)
-        for _fn in ("check_main_model_exists", "check_model_exists"):
-            if hasattr(_m, _fn):
-                setattr(_m, _fn, lambda *a, **kw: True)
-        for _fn in ("ensure_main_model", "ensure_dit_model", "ensure_lm_model"):
-            if hasattr(_m, _fn):
-                setattr(_m, _fn, lambda *a, **kw: (True, "local NVMe ready"))
-    except Exception:
-        pass
+ASPECT_VID = {
+    "9:16": (480, 832),
+    "16:9": (832, 480),
+    "1:1": (640, 640),
+}
 
-dit = None
-llm = None
-current_lora_mode = None
+# Native 720p dimensions for 5B TI2V (trained specifically at 720p; 480p blurs faces!)
+ASPECT_VID_5B_HD = {
+    "9:16": (704, 1280),
+    "16:9": (1280, 704),
+    "1:1": (960, 960),
+}
 
-
-def _ensure_loras_downloaded():
-    if os.path.exists(os.path.join(LORA_ROOT, "final_lora")) and os.path.exists(os.path.join(LORA_ROOT, "mahraganat_lora")):
-        return
-    os.makedirs(LORA_ROOT, exist_ok=True)
-    tmp_tar = "/tmp/dodo_loras.tar.gz"
-    print(f"[DODO SERVERLESS] Downloading LoRA pack from {LORA_BACKUP_URL}...", flush=True)
-    urllib.request.urlretrieve(LORA_BACKUP_URL, tmp_tar)
-    with tarfile.open(tmp_tar, "r:gz") as tf:
-        tf.extractall(LORA_ROOT)
-    os.remove(tmp_tar)
-    print("[DODO SERVERLESS] 4 LoRAs extracted OK!", flush=True)
+DEFAULT_NEG = (
+    "worst quality, low quality, blurry, distorted, deformed, warped face, morphing face, "
+    "melting background, extra limbs, watermark, text, subtitle, static, overexposed, lowres, ugly, artifacts"
+)
 
 
-def _adapter(name: str) -> str:
-    p = os.path.join(LORA_ROOT, name)
-    return os.path.join(p, "adapter") if os.path.exists(os.path.join(p, "adapter")) else p
-
-
-def _ensure_lora(mode: str, scale: float):
-    global current_lora_mode
-    if mode != current_lora_mode:
+def _unload_active():
+    global _active_name, _active_pipe
+    if _active_pipe is not None:
         try:
-            dit.unload_lora()
+            del _active_pipe
         except Exception:
             pass
-        if mode == "none":
-            dit.set_use_lora(False)
-        else:
-            d = _adapter(mode)
-            if os.path.exists(d):
-                dit.load_lora(d)
-                dit.set_use_lora(True)
-        current_lora_mode = mode
-    if mode != "none":
-        dit.set_lora_scale(scale)
+    _active_pipe = None
+    _active_name = None
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
-def _init_models():
-    global dit, llm
-    if dit is not None and llm is not None:
-        return
-    _ensure_loras_downloaded()
-    # Load 4B LM FIRST while GPU has full 22+ GB free (avoids FP32->BF16 22.1GB peak OOM on 22GB 4090s!)
-    llm = LLMHandler()
-    msg2, ok2 = llm.initialize(checkpoint_dir=CKPT, lm_model_path="acestep-5Hz-lm-4B", backend="pt", device="cuda", offload_to_cpu=False)
-    if not ok2:
-        raise RuntimeError(f"LM 4B init failed: {msg2}")
-    torch.cuda.empty_cache()
-    dit = AceStepHandler()
-    msg, ok = dit.initialize_service(project_root=DATA_ROOT, config_path="acestep-v15-sft", device="cuda", offload_to_cpu=False)
-    if not ok:
-        raise RuntimeError(f"DiT init failed: {msg}")
-    torch.cuda.empty_cache()
-    _ensure_lora("final_lora", 0.85)
-    print("=== DODO MODEL V1 SERVERLESS WORKER READY ===", flush=True)
-
-
-def _resolve_studio_voice(voice_id: str, voice_ref_b64: str, tmpdir: str, voice_ref_url: str = "") -> str:
-    """Resolve either user-uploaded custom voice (URL or base64) or a built-in Egyptian Studio Voice."""
-    if voice_ref_url or voice_ref_b64:
-        p = os.path.join(tmpdir, "custom_voice_ref.wav")
-        raw = os.path.join(tmpdir, "custom_voice_raw")
-        if voice_ref_url:
-            req = urllib.request.Request(voice_ref_url, headers={"User-Agent": "MRA-Dodo-Worker/1.0"})
-            with urllib.request.urlopen(req, timeout=30) as resp, open(raw, "wb") as f:
-                f.write(resp.read())
-        else:
-            with open(raw, "wb") as f:
-                f.write(base64.b64decode(voice_ref_b64))
-        # Normalize & trim to 25s max mono/44.1kHz clean WAV for Seed-VC
-        subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-i", raw, "-t", "25", "-ar", "44100", "-ac", "1", p],
-            check=True,
-        )
-        return p
-
-    if not voice_id or voice_id in ("none", "default", "auto"):
-        return ""
-
-    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", voice_id)
-    if not safe_id:
-        return ""
-
-    # 1. Check built-in container studio_voices & Global Volume first
-    os.makedirs(STUDIO_VOICE_CACHE, exist_ok=True)
-    cached = os.path.join(STUDIO_VOICE_CACHE, f"{safe_id}.wav")
-    if os.path.exists(cached) and os.path.getsize(cached) > 10000:
-        return cached
-
-    for base_dir in ("/workspace/studio_voices", "/runpod-volume/studio_voices"):
-        for ext in ("wav", "mp3"):
-            local_p = os.path.join(base_dir, f"{safe_id}.{ext}")
-            if os.path.exists(local_p):
-                subprocess.run(
-                    ["ffmpeg", "-y", "-v", "error", "-i", local_p, "-t", "25", "-ar", "44100", "-ac", "1", cached],
-                    check=True,
-                )
-                return cached
-
-    # 2. Fallback: fetch from Cloudflare R2 (~50ms)
-
-    for ext in ("wav", "mp3"):
-        url = f"{STUDIO_VOICE_BASE_URL}/{safe_id}.{ext}"
-        dl_p = os.path.join(STUDIO_VOICE_CACHE, f"{safe_id}_dl.{ext}")
-        try:
-            urllib.request.urlretrieve(url, dl_p)
-            subprocess.run(
-                ["ffmpeg", "-y", "-v", "error", "-i", dl_p, "-t", "25", "-ar", "44100", "-ac", "1", cached],
-                check=True,
+def _get_flux():
+    global _active_name, _active_pipe
+    if _active_name == "flux" and _active_pipe is not None:
+        return _active_pipe
+    _unload_active()
+    src = FLUX_DIR if os.path.exists(os.path.join(FLUX_DIR, "model_index.json")) else "unsloth/FLUX.1-schnell"
+    print(f"[DODO VIDEO] Loading image engine from {src}...", flush=True)
+    pipe = FluxPipeline.from_pretrained(src, torch_dtype=torch.bfloat16)
+    # Auto-load UltraRealism LoRA for DSLR-grade photorealism (300MB, one-time download)
+    try:
+        lora_file = os.path.join(FLUX_REALISM_DIR, "Canopus-LoRA-Flux-UltraRealism.safetensors")
+        if not os.path.exists(lora_file):
+            os.makedirs(FLUX_REALISM_DIR, exist_ok=True)
+            from huggingface_hub import hf_hub_download
+            hf_hub_download(
+                "prithivMLmods/Canopus-LoRA-Flux-UltraRealism-2.0",
+                filename="Canopus-LoRA-Flux-UltraRealism.safetensors",
+                local_dir=FLUX_REALISM_DIR,
             )
-            os.remove(dl_p)
-            print(f"[DODO STUDIO VOICE] Cached '{safe_id}' from R2 OK!", flush=True)
-            return cached
-        except Exception as e:
-            print(f"[DODO STUDIO VOICE] Fetch {url} skipped: {e}", flush=True)
-    return ""
-
-
-def _apply_human_voice_conversion(song_wav: str, target_voice_wav: str, tmpdir: str, semi_tone_shift: int = 0) -> str:
-    """
-    99% Human Studio Vocal Pipeline:
-      1. Demucs (htdemucs, 2-stems) separates vocals + instrumental bed (~1.5s on GPU)
-      2. Seed-VC Singing 44.1kHz (--f0-condition True, RMVPE pitch) converts vocals to real human voice (~5s)
-      3. FFmpeg studio vocal chain + mix back onto instrumental bed
-    Returns path to mixed WAV (or original song_wav on fallback).
-    """
-    try:
-        torch.cuda.empty_cache()
-        sep_dir = os.path.join(tmpdir, "demucs_out")
-        print("[DODO HUMAN VC] Step 1/3: Separating vocals with Demucs (htdemucs)...", flush=True)
-        subprocess.run(
-            [
-                sys.executable, "-m", "demucs",
-                "-n", "htdemucs",
-                "--two-stems=vocals",
-                "-d", "cuda",
-                "-o", sep_dir,
-                song_wav,
-            ],
-            check=True,
-        )
-        vocals_list = glob.glob(os.path.join(sep_dir, "**", "vocals.wav"), recursive=True)
-        inst_list = glob.glob(os.path.join(sep_dir, "**", "no_vocals.wav"), recursive=True)
-        if not vocals_list or not inst_list:
-            raise RuntimeError("Demucs did not produce vocals.wav / no_vocals.wav")
-        vocals_wav, inst_wav = vocals_list[0], inst_list[0]
-
-        vc_out_dir = os.path.join(tmpdir, "seed_vc_out")
-        os.makedirs(vc_out_dir, exist_ok=True)
-        print(f"[DODO HUMAN VC] Step 2/3: Converting vocals with Seed-VC 44.1kHz (shift={semi_tone_shift})...", flush=True)
-        subprocess.run(
-            [
-                sys.executable, os.path.join(SEED_VC_ROOT, "inference.py"),
-                "--source", vocals_wav,
-                "--target", target_voice_wav,
-                "--output", vc_out_dir,
-                "--f0-condition", "True",
-                "--diffusion-steps", "30",
-                "--inference-cfg-rate", "0.7",
-                "--semi-tone-shift", str(semi_tone_shift),
-                "--fp16", "True",
-            ],
-            cwd=SEED_VC_ROOT,
-            check=True,
-        )
-        vc_wavs = sorted(glob.glob(os.path.join(vc_out_dir, "**", "*.wav"), recursive=True))
-        if not vc_wavs:
-            raise RuntimeError("Seed-VC did not produce an output WAV")
-        human_vocals = vc_wavs[0]
-
-        mixed_wav = os.path.join(tmpdir, "human_mixed.wav")
-        print("[DODO HUMAN VC] Step 3/3: Mixing 99% human vocals + commercial studio chain onto music bed...", flush=True)
-        filter_complex = (
-            "[0:a]highpass=f=85,equalizer=f=260:t=q:w=1.3:g=-1.8,"
-            "equalizer=f=3400:t=q:w=1.4:g=2.5,equalizer=f=11500:t=q:w=1.1:g=2.2,"
-            "acompressor=threshold=-16dB:ratio=2.8:attack=6:release=85:makeup=1.8,"
-            "aecho=0.82:0.86:38|64:0.15|0.10,volume=1.08[vox];"
-            "[1:a]volume=0.93[inst];"
-            "[vox][inst]amix=inputs=2:duration=longest:normalize=0[out]"
-        )
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-v", "error",
-                "-i", human_vocals,
-                "-i", inst_wav,
-                "-filter_complex", filter_complex,
-                "-map", "[out]",
-                "-ar", "48000", "-ac", "2",
-                mixed_wav,
-            ],
-            check=True,
-        )
-        print("[DODO HUMAN VC] 99% Human Studio Vocal pipeline complete!", flush=True)
-        return mixed_wav
+        pipe.load_lora_weights(FLUX_REALISM_DIR, weight_name="Canopus-LoRA-Flux-UltraRealism.safetensors")
+        pipe.fuse_lora(lora_scale=0.65)
+        print("[DODO VIDEO] UltraRealism LoRA fused!", flush=True)
     except Exception as e:
-        print(f"[DODO HUMAN VC] Fallback to original Dodo vocals due to error: {e}", flush=True)
-        traceback.print_exc()
-        return song_wav
+        print(f"[DODO VIDEO] UltraRealism LoRA skipped: {e}", flush=True)
+    pipe.vae.enable_slicing()
+    pipe.enable_sequential_cpu_offload()
+    _active_name = "flux"
+    _active_pipe = pipe
+    print("[DODO VIDEO] Image engine READY!", flush=True)
+    return pipe
 
 
-def _prepare_remix_stems(ref_path: str, tmpdir: str):
-    """
-    Separate uploaded song via Demucs (4-stems in 1 GPU pass):
-      - no_drums.wav (vocals + bass + melody, ZERO old drums -> no double-drums clash)
-      - orig_vocals.wav (pure original singer, if vocals are present above -42dB RMS)
-    """
+def _ensure_wan14b_t2v_and_4step_lora():
+    """Ensure 14B T2V NF4 (in_channels=16, already on NVMe) + LightX2V T2V 4-Step LoRAs are ready."""
+    from huggingface_hub import snapshot_download, hf_hub_download
+    ready_14b = (
+        os.path.exists(os.path.join(WAN14B_DIR, "model_index.json"))
+        and os.path.exists(os.path.join(WAN14B_DIR, "transformer", "diffusion_pytorch_model.safetensors"))
+        and os.path.exists(os.path.join(WAN14B_DIR, "transformer_2", "diffusion_pytorch_model.safetensors"))
+    )
+    if not ready_14b:
+        os.makedirs(WAN14B_DIR, exist_ok=True)
+        print("[DODO VIDEO] Downloading 14B Cinema Engine (NF4, 21.6GB, one-time)...", flush=True)
+        snapshot_download(
+            "lopho/Wan2.2-I2V-A14B-Diffusers_nf4",
+            local_dir=WAN14B_DIR,
+            ignore_patterns=["*.md", ".git*"],
+        )
+    os.makedirs(WAN14B_LORA_DIR, exist_ok=True)
+    high_name = "wan2.2_t2v_A14b_high_noise_lora_rank64_lightx2v_4step_1217.safetensors"
+    low_name = "wan2.2_t2v_A14b_low_noise_lora_rank64_lightx2v_4step_1217.safetensors"
+    for fname in (high_name, low_name):
+        if not os.path.exists(os.path.join(WAN14B_LORA_DIR, fname)):
+            print(f"[DODO VIDEO] Downloading T2V 4-Step speed LoRA ({fname})...", flush=True)
+            hf_hub_download("lightx2v/Wan2.2-Distill-Loras", filename=fname, local_dir=WAN14B_LORA_DIR)
+    return high_name, low_name
+
+
+def _load_4bit_umt5(model_dir: str):
+    """Load UMT5-XXL text_encoder in 4-bit NF4 (3GB instead of 11.4GB RAM) to prevent Linux OOM exit 137 on 32GB workers."""
     try:
-        import numpy as np
-        import soundfile as sf
-        torch.cuda.empty_cache()
-        sep_dir = os.path.join(tmpdir, "remix_demucs")
-        print("[DODO DJ REMIX] Separating 4 stems with Demucs (htdemucs)...", flush=True)
-        subprocess.run(
-            [
-                sys.executable, "-m", "demucs",
-                "-n", "htdemucs",
-                "-d", "cuda",
-                "-o", sep_dir,
-                ref_path,
-            ],
-            check=True,
-        )
-        voc_l = glob.glob(os.path.join(sep_dir, "**", "vocals.wav"), recursive=True)
-        bass_l = glob.glob(os.path.join(sep_dir, "**", "bass.wav"), recursive=True)
-        other_l = glob.glob(os.path.join(sep_dir, "**", "other.wav"), recursive=True)
-        if not (voc_l and bass_l and other_l):
-            return ref_path, ""
-
-        voc_wav, bass_wav, other_wav = voc_l[0], bass_l[0], other_l[0]
-        no_drums_wav = os.path.join(tmpdir, "no_drums.wav")
-        bass_other_wav = os.path.join(tmpdir, "bass_other.wav")
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-v", "error",
-                "-i", voc_wav, "-i", bass_wav, "-i", other_wav,
-                "-filter_complex", "[0:a][1:a][2:a]amix=inputs=3:duration=longest:normalize=0[out]",
-                "-map", "[out]", "-ar", "44100", "-ac", "2",
-                no_drums_wav,
-            ],
-            check=True,
-        )
-        # Pure harmonic bed (NO old singer vocals, NO old drums) for remixes with NEW lyrics
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-v", "error",
-                "-i", bass_wav, "-i", other_wav,
-                "-filter_complex", "[0:a][1:a]amix=inputs=2:duration=longest:normalize=0[out]",
-                "-map", "[out]", "-ar", "44100", "-ac", "2",
-                bass_other_wav,
-            ],
-            check=True,
-        )
-        # Check if original song actually contains singing vocals (RMS > 0.008 ~ -42dB)
-        data, _ = sf.read(voc_wav, dtype="float32")
-        rms = float(np.sqrt(np.mean(np.square(data)))) if data.size else 0.0
-        has_voc = rms > 0.008
-        print(f"[DODO DJ REMIX] Stems ready! vocals_rms={rms:.4f} (has_vocals={has_voc})", flush=True)
-        return no_drums_wav, bass_other_wav, (voc_wav if has_voc else "")
+        from transformers import UMT5EncoderModel, BitsAndBytesConfig
+        te_dir = os.path.join(model_dir, "text_encoder")
+        if not os.path.exists(te_dir):
+            return None
+        qcfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)
+        te = UMT5EncoderModel.from_pretrained(te_dir, quantization_config=qcfg, torch_dtype=torch.bfloat16, low_cpu_mem_usage=True)
+        print("[DODO VIDEO] UMT5 text_encoder loaded in 4-bit (saved ~8.4GB RAM!)", flush=True)
+        return te
     except Exception as e:
-        print(f"[DODO DJ REMIX] Stem separation fallback to original audio: {e}", flush=True)
-        return ref_path, ref_path, ""
+        print(f"[DODO VIDEO] 4-bit UMT5 fallback to bf16: {e}", flush=True)
+        return None
 
 
-def _mix_dj_remix_vocals(remix_bed_wav: str, orig_vocals_wav: str, tmpdir: str) -> str:
-    """Layer original singer's crystal-clear vocals onto the newly generated instrumental remix beat."""
+def _get_wan14b_t2v():
+    """Load Hollywood-grade 14B T2V NF4 (in_channels=16) + LightX2V T2V 4-Step Distill LoRAs (~25s per 5s clip!)."""
+    global _active_name, _active_pipe
+    if _active_name == "wan14b_t2v" and _active_pipe is not None:
+        return _active_pipe
+    _unload_active()
+    high_name, low_name = _ensure_wan14b_t2v_and_4step_lora()
+    print("[DODO VIDEO] Loading 14B T2V Cinema Engine + 4-Step Speed LoRA...", flush=True)
+    te_4bit = _load_4bit_umt5(WAN14B_DIR)
+    pipe_kw = {"torch_dtype": torch.bfloat16, "low_cpu_mem_usage": True}
+    if te_4bit is not None:
+        pipe_kw["text_encoder"] = te_4bit
+    pipe = WanPipeline.from_pretrained(WAN14B_DIR, **pipe_kw)
+    gc.collect()
     try:
-        mixed_wav = os.path.join(tmpdir, "dj_remix_mixed.wav")
-        print("[DODO DJ REMIX] Mixing original vocals onto new remix arrangement with vocal-pocket EQ...", flush=True)
-        filter_complex = (
-            "[0:a]highpass=f=90,equalizer=f=260:t=q:w=1.3:g=-1.5,"
-            "equalizer=f=3400:t=q:w=1.4:g=2.5,equalizer=f=11000:t=q:w=1.1:g=2.0,"
-            "acompressor=threshold=-15dB:ratio=2.8:attack=6:release=80:makeup=2.0,"
-            "aecho=0.82:0.86:40|66:0.16|0.10,volume=1.12[vox];"
-            "[1:a]equalizer=f=3000:t=q:w=1.2:g=-2.0,volume=0.88[inst];"
-            "[vox][inst]amix=inputs=2:duration=shortest:normalize=0[out]"
+        pipe.load_lora_weights(WAN14B_LORA_DIR, weight_name=high_name, adapter_name="high_noise")
+        pipe.load_lora_weights(
+            WAN14B_LORA_DIR,
+            weight_name=low_name,
+            adapter_name="low_noise",
+            load_into_transformer_2=True,
         )
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-v", "error",
-                "-i", orig_vocals_wav,
-                "-i", remix_bed_wav,
-                "-filter_complex", filter_complex,
-                "-map", "[out]",
-                "-ar", "48000", "-ac", "2",
-                mixed_wav,
-            ],
-            check=True,
-        )
-        return mixed_wav
-    except Exception as e:
-        print(f"[DODO DJ REMIX] Mix fallback to remix bed: {e}", flush=True)
-        return remix_bed_wav
+        pipe.set_adapters(["high_noise", "low_noise"], adapter_weights=[1.0, 1.0])
+        print("[DODO VIDEO] 14B T2V 4-Step Speed LoRAs attached!", flush=True)
+    except Exception as lora_err:
+        print(f"[DODO VIDEO] 4-Step LoRA attach warning: {lora_err}", flush=True)
+    pipe.vae.enable_tiling()
+    pipe.vae.enable_slicing()
+    pipe.enable_model_cpu_offload()
+    gc.collect()
+    _active_name = "wan14b_t2v"
+    _active_pipe = pipe
+    print("[DODO VIDEO] 14B T2V Cinema Engine READY!", flush=True)
+    return pipe
 
 
-def _handle_separate_stems(inp: dict) -> dict:
-    """Fast 4-stem AI separation (vocals, drums, bass, other) via Demucs without loading ACE-Step models!"""
-    audio_url = inp.get("audio_url", "")
-    audio_b64 = inp.get("audio_b64", "")
-    if not audio_url and not audio_b64:
-        return {"error": "audio_url or audio_b64 is required"}
+def _get_wan(mode: str):
+    """Fallback 5B loader used only if needed."""
+    global _active_name, _active_pipe
+    if _active_name == mode and _active_pipe is not None:
+        return _active_pipe
+    _unload_active()
+    src = WAN_DIR if os.path.exists(os.path.join(WAN_DIR, "model_index.json")) else "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+    print(f"[DODO VIDEO] Loading {mode} from {src}...", flush=True)
+    cls = WanImageToVideoPipeline if mode == "wan_i2v" else WanPipeline
+    pipe = cls.from_pretrained(src, torch_dtype=torch.bfloat16)
+    pipe.enable_model_cpu_offload()
+    _active_name = mode
+    _active_pipe = pipe
+    print(f"[DODO VIDEO] {mode} READY!", flush=True)
+    return pipe
+
+
+def _load_pil_image(inp: dict) -> Image.Image:
+    if inp.get("image_b64"):
+        raw = base64.b64decode(inp["image_b64"])
+        return Image.open(io.BytesIO(raw)).convert("RGB")
+    if inp.get("image_url"):
+        req = urllib.request.Request(inp["image_url"], headers={"User-Agent": "MRA-Dodo-Video/1.0"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return Image.open(io.BytesIO(resp.read())).convert("RGB")
+    raise ValueError("image_url or image_b64 is required for image2video")
+
+
+def _run_text2image(inp: dict) -> dict:
+    prompt = str(inp.get("prompt", "")).strip()
+    if not prompt:
+        return {"error": "prompt is required"}
+    aspect = str(inp.get("aspect_ratio", "9:16"))
+    w, h = ASPECT_IMG.get(aspect, (768, 1344))
+    steps = max(2, min(8, int(inp.get("steps", 4))))
+    seed = int(inp.get("seed", -1))
+
+    pipe = _get_flux()
+    gen = torch.Generator("cpu").manual_seed(seed) if seed >= 0 else None
+    img = pipe(
+        prompt=prompt,
+        width=w,
+        height=h,
+        num_inference_steps=steps,
+        guidance_scale=0.0,
+        generator=gen,
+    ).images[0]
+
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=93)
+    return {
+        "image_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
+        "content_type": "image/jpeg",
+        "width": w,
+        "height": h,
+    }
+
+
+def _build_shot_prompts(prompt: str, shots: int) -> list:
+    """Ensure multi-shot videos (10s-30s) evolve across distinct camera angles/beats instead of repeating shot 1!"""
+    if shots <= 1:
+        return [prompt]
+    # Check if user wrote timestamped beats like "0-5s: ..." or "5-8s: ..."
+    beat_matches = list(re.finditer(r"(?:^|\n|\s)(\d+(?:[.,]\d+)?\s*-\s*\d+(?:[.,]\d+)?\s*s\s*:)", prompt, re.I))
+    if len(beat_matches) >= 2:
+        base_ctx = prompt[:beat_matches[0].start()].strip()
+        beats = []
+        for i, m in enumerate(beat_matches):
+            end = beat_matches[i + 1].start() if i + 1 < len(beat_matches) else len(prompt)
+            beats.append(prompt[m.start():end].strip())
+        out = []
+        for s_idx in range(shots):
+            b_idx = min(len(beats) - 1, int(s_idx * len(beats) / shots))
+            out.append(f"{base_ctx[:220]} {beats[b_idx]}".strip())
+        return out
+
+    # Multi-angle Hollywood commercial camera progression (each 5s shot = fresh angle + action evolution)
+    angles = [
+        "Opening wide establishing shot, dramatic start of action: ",
+        "Cut to intense close-up side tracking shot from a completely different low camera angle, fast action progression: ",
+        "Cut to dynamic rear-quarter chase camera angle, peak high-energy climax motion: ",
+        "Cut to sweeping elevated aerial angle revealing the full environment and motion: ",
+        "Cut to dramatic slow-motion hero detail shot with glowing highlights: ",
+        "Cut to cinematic wide pull-back hero finale shot: ",
+    ]
+    return [f"{angles[i % len(angles)]}{prompt}" for i in range(shots)]
+
+
+def _run_video(inp: dict, is_i2v: bool) -> dict:
+    """
+    Hybrid Fast Cinema Pipeline:
+      - Text-to-Video (is_i2v=False): 14B Cinema Engine (NF4, in_channels=16) + 4-Step Speed LoRA -> 6 steps (~25-35s per 5s clip!)
+      - Image-to-Video (is_i2v=True): 14B I2V Cinema Engine (if installed on NVMe) or native 720p HD TI2V-5B fallback
+    """
+    global _active_name, _active_pipe
+    prompt = str(inp.get("prompt", "cinematic smooth camera motion, sharp focus, ultra-detailed")).strip()
+    neg = str(inp.get("negative_prompt", DEFAULT_NEG))
+    aspect = str(inp.get("aspect_ratio", "9:16"))
+    w, h = ASPECT_VID.get(aspect, (480, 832))
+    duration_sec = max(5, min(30, int(inp.get("duration_sec", 5))))
+    fps = int(inp.get("fps", 16))
+    num_frames = int(inp.get("num_frames", 81))
+    num_frames = max(49, min(121, ((num_frames - 1) // 4) * 4 + 1))
+    shots = max(1, min(6, round(duration_sec / max(4.0, num_frames / float(fps)))))
+    seed = int(inp.get("seed", -1))
+
+    mod_v = 32 if is_i2v else 16
+    target_w = (w // mod_v) * mod_v
+    target_h = (h // mod_v) * mod_v
+
+    all_frames = []
+
+    if not is_i2v:
+        # 14B T2V + 4-Step Speed LoRA (4 distilled steps, guidance=1.0 -> 33% faster & cheaper Hollywood quality!)
+        steps = max(4, min(8, int(inp.get("steps", 4))))
+        guidance = float(inp.get("guidance_scale", 1.0))
+        pipe = _get_wan14b_t2v()
+        shot_prompts = _build_shot_prompts(prompt, shots)
+        for shot_idx in range(shots):
+            cur_seed = (seed + shot_idx * 7919) if seed >= 0 else random.randint(1, 2147483647)
+            gen = torch.Generator("cpu").manual_seed(cur_seed)
+            cur_prompt = shot_prompts[shot_idx]
+            print(f"[DODO VIDEO] Generating 14B T2V 4-Step shot {shot_idx + 1}/{shots} (seed={cur_seed}, {num_frames}f @ {fps}fps, steps={steps})...", flush=True)
+            shot_frames = list(
+                pipe(
+                    prompt=cur_prompt,
+                    negative_prompt=neg,
+                    height=target_h,
+                    width=target_w,
+                    num_frames=num_frames,
+                    num_inference_steps=steps,
+                    guidance_scale=guidance,
+                    generator=gen,
+                ).frames[0]
+            )
+            all_frames.extend(shot_frames if shot_idx == 0 else shot_frames[1:])
+    else:
+        # True 36-channel 14B I2V Cinema Engine (NF4, 25.57GB) + LightX2V I2V 4-Step Speed LoRA -> 4 steps (~25s per 5s clip!)
+        steps = max(4, min(8, int(inp.get("steps", 4))))
+        guidance = float(inp.get("guidance_scale", 1.0))
+        if _active_name != "wan14b_i2v" or _active_pipe is None:
+            _unload_active()
+            from huggingface_hub import snapshot_download, hf_hub_download
+            ready_i2v_14b = (
+                os.path.exists(os.path.join(WAN14B_I2V_DIR, "model_index.json"))
+                and os.path.exists(os.path.join(WAN14B_I2V_DIR, "transformer", "config.json"))
+                and os.path.exists(os.path.join(WAN14B_I2V_DIR, "transformer_2", "config.json"))
+                and any(f.endswith(".safetensors") for f in os.listdir(os.path.join(WAN14B_I2V_DIR, "transformer")))
+                and any(f.endswith(".safetensors") for f in os.listdir(os.path.join(WAN14B_I2V_DIR, "transformer_2")))
+            )
+            if not ready_i2v_14b:
+                # Free old 32GB 5B model so 25.57GB 14B I2V fits comfortably on 115GB NVMe with 23GB+ spare!
+                if os.path.exists(WAN_DIR):
+                    print("[DODO VIDEO] Removing legacy 5B model (32GB) to make room for 14B I2V Cinema Engine...", flush=True)
+                    shutil.rmtree(WAN_DIR, ignore_errors=True)
+                os.makedirs(WAN14B_I2V_DIR, exist_ok=True)
+                print("[DODO VIDEO] Downloading 14B I2V Cinema Engine (NF4, 25.6GB, one-time)...", flush=True)
+                snapshot_download(
+                    "Meatfucker/Wan2.2-I2V-A14B-bnb-nf4",
+                    local_dir=WAN14B_I2V_DIR,
+                    ignore_patterns=["*.md", ".git*"],
+                )
+                shutil.rmtree(os.path.join(WAN14B_I2V_DIR, ".cache"), ignore_errors=True)
+            os.makedirs(WAN14B_LORA_DIR, exist_ok=True)
+            hi_i2v = "wan2.2_i2v_A14b_high_noise_lora_rank64_lightx2v_4step_1022.safetensors"
+            lo_i2v = "wan2.2_i2v_A14b_low_noise_lora_rank64_lightx2v_4step_1022.safetensors"
+            for fn in (hi_i2v, lo_i2v):
+                if not os.path.exists(os.path.join(WAN14B_LORA_DIR, fn)):
+                    print(f"[DODO VIDEO] Downloading I2V 4-Step speed LoRA ({fn})...", flush=True)
+                    hf_hub_download("lightx2v/Wan2.2-Distill-Loras", filename=fn, local_dir=WAN14B_LORA_DIR)
+            print("[DODO VIDEO] Loading 14B I2V Cinema Engine + 4-Step LoRA...", flush=True)
+            te_4bit = _load_4bit_umt5(WAN14B_I2V_DIR)
+            pipe_kw = {"torch_dtype": torch.bfloat16, "low_cpu_mem_usage": True}
+            if te_4bit is not None:
+                pipe_kw["text_encoder"] = te_4bit
+            pipe = WanImageToVideoPipeline.from_pretrained(WAN14B_I2V_DIR, **pipe_kw)
+            gc.collect()
+            try:
+                pipe.load_lora_weights(WAN14B_LORA_DIR, weight_name=hi_i2v, adapter_name="high_noise")
+                pipe.load_lora_weights(WAN14B_LORA_DIR, weight_name=lo_i2v, adapter_name="low_noise", load_into_transformer_2=True)
+                pipe.set_adapters(["high_noise", "low_noise"], adapter_weights=[1.0, 1.0])
+                print("[DODO VIDEO] 14B I2V 4-Step Speed LoRAs attached!", flush=True)
+            except Exception as e:
+                print(f"[DODO VIDEO] I2V 4-Step LoRA attach warning: {e}", flush=True)
+            pipe.vae.enable_tiling()
+            pipe.vae.enable_slicing()
+            pipe.enable_model_cpu_offload()
+            _active_name = "wan14b_i2v"
+            _active_pipe = pipe
+            print("[DODO VIDEO] 14B I2V Cinema Engine READY!", flush=True)
+        else:
+            pipe = _active_pipe
+
+        current_img = ImageOps.fit(_load_pil_image(inp), (target_w, target_h), method=Image.LANCZOS)
+        for shot_idx in range(shots):
+            gen = torch.Generator("cpu").manual_seed(seed + shot_idx) if seed >= 0 else None
+            print(f"[DODO VIDEO] Generating I2V shot {shot_idx + 1}/{shots} ({target_w}x{target_h}, {num_frames}f @ {fps}fps, steps={steps})...", flush=True)
+            shot_frames = list(
+                pipe(
+                    image=current_img,
+                    prompt=prompt,
+                    negative_prompt=neg,
+                    height=target_h,
+                    width=target_w,
+                    num_frames=num_frames,
+                    num_inference_steps=steps,
+                    guidance_scale=guidance,
+                    generator=gen,
+                ).frames[0]
+            )
+            all_frames.extend(shot_frames if shot_idx == 0 else shot_frames[1:])
+            last_f = shot_frames[-1]
+            if isinstance(last_f, Image.Image):
+                current_img = last_f.convert("RGB").resize((target_w, target_h), Image.LANCZOS)
+            else:
+                arr = np.asarray(last_f)
+                if arr.dtype != np.uint8:
+                    arr = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
+                current_img = Image.fromarray(arr).convert("RGB").resize((target_w, target_h), Image.LANCZOS)
+
+    auto_audio = bool(inp.get("auto_audio", True))
+    actual_dur = round(len(all_frames) / float(fps), 2)
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        src_path = os.path.join(tmpdir, "input_audio")
+        raw_mp4 = os.path.join(tmpdir, "raw.mp4")
+        out_mp4 = os.path.join(tmpdir, "out.mp4")
+        export_to_video(all_frames, raw_mp4, fps=fps)
+
+        # Automatic AI Video-to-Audio (synchronized SFX: engine roar, rain, footsteps + cinematic music)
+        ai_audio_path = ""
+        if auto_audio and os.path.isdir(MMAUDIO_ROOT):
+            try:
+                _unload_active()
+                os.makedirs(os.path.join(MMAUDIO_WEIGHTS, "weights"), exist_ok=True)
+                os.makedirs(os.path.join(MMAUDIO_WEIGHTS, "ext_weights"), exist_ok=True)
+                for sub in ("weights", "ext_weights"):
+                    dst = os.path.join(MMAUDIO_ROOT, sub)
+                    src = os.path.join(MMAUDIO_WEIGHTS, sub)
+                    if os.path.islink(dst):
+                        os.unlink(dst)
+                    elif os.path.isdir(dst):
+                        shutil.rmtree(dst, ignore_errors=True)
+                    os.symlink(src, dst)
+
+                aud_dir = os.path.join(tmpdir, "mmaudio_out")
+                os.makedirs(aud_dir, exist_ok=True)
+                # Build hyper-realistic Foley/SFX audio prompt (NO generic music drowning out real engine/rain/drift sounds!)
+                pl = prompt.lower()
+                sfx_hints = []
+                if any(k in pl for k in ("car", "ferrari", "lamborghini", "bmw", "porsche", "drift", "race", "supercar", "truck", "motorcycle", "bike")):
+                    sfx_hints.append("loud realistic supercar V8 V12 engine roaring and revving, deep exhaust rumble, tire screeching drift on asphalt")
+                if any(k in pl for k in ("rain", "wet", "storm", "puddle", "water", "ocean", "sea")):
+                    sfx_hints.append("rain drops hitting metal and wet asphalt, water splashing")
+                if any(k in pl for k in ("city", "street", "new york", "cairo", "traffic", "taxi", "sidewalk")):
+                    sfx_hints.append("authentic busy city street ambience, passing cars, footsteps")
+                if any(k in pl for k in ("bird", "pigeon", "eagle", "wing", "fly")):
+                    sfx_hints.append("wings flapping, wind rushing past")
+                if any(k in pl for k in ("fire", "smoke", "explosion", "laser", "robot", "mech")):
+                    sfx_hints.append("mechanical servo whirring, deep bass rumble, crisp realistic impacts")
+                sfx_prefix = (", ".join(sfx_hints) + ", ") if sfx_hints else ""
+                aud_prompt = f"{sfx_prefix}hyper-realistic real-world foley sound effects and natural ambient audio matching: {prompt[:320]}"
+                print(f"[DODO VIDEO] Generating synchronized real-world AI SFX ({actual_dur}s)...", flush=True)
+                env = os.environ.copy()
+                env["PYTHONPATH"] = f"{MMAUDIO_ROOT}:{env.get('PYTHONPATH', '')}"
+                subprocess.run(
+                    [
+                        "python3", os.path.join(MMAUDIO_ROOT, "demo.py"),
+                        "--variant", "large_44k_v2",
+                        "--video", raw_mp4,
+                        "--prompt", aud_prompt,
+                        "--negative_prompt", "music, background music, soundtrack, synth, melody, singing, speech, talking, silence, distortion",
+                        "--duration", str(actual_dur),
+                        "--num_steps", "25",
+                        "--cfg_strength", "5.0",
+                        "--output", aud_dir,
+                        "--skip_video_composite",
+                    ],
+                    cwd=MMAUDIO_ROOT,
+                    env=env,
+                    check=True,
+                    timeout=180,
+                )
+                for fn in os.listdir(aud_dir):
+                    if fn.endswith((".flac", ".wav", ".mp3")):
+                        ai_audio_path = os.path.join(aud_dir, fn)
+                        break
+                if ai_audio_path:
+                    print(f"[DODO VIDEO] Synchronized AI audio ready: {ai_audio_path}", flush=True)
+            except Exception as aud_err:
+                print(f"[DODO VIDEO] Auto-audio skipped (video unaffected): {aud_err}", flush=True)
+                ai_audio_path = ""
+
+        # Re-encode with crisp H.264 yuv420p (CRF 18) + synchronized AI audio if generated
+        if ai_audio_path and os.path.exists(ai_audio_path):
+            fade_out = max(0.3, actual_dur - 0.8)
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-i", raw_mp4,
+                    "-i", ai_audio_path,
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "fast",
+                    "-c:a", "aac", "-b:a", "192k",
+                    "-af", f"afade=t=in:st=0:d=0.25,afade=t=out:st={fade_out:.2f}:d=0.8",
+                    "-shortest",
+                    "-movflags", "+faststart",
+                    out_mp4,
+                ],
+                check=True,
+            )
+        else:
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-i", raw_mp4,
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "fast",
+                    "-movflags", "+faststart",
+                    out_mp4,
+                ],
+                check=True,
+            )
+        video_b64 = base64.b64encode(Path(out_mp4).read_bytes()).decode("ascii")
+        return {
+            "video_b64": video_b64,
+            "content_type": "video/mp4",
+            "width": target_w,
+            "height": target_h,
+            "has_audio": bool(ai_audio_path),
+            "fps": fps,
+            "num_frames": len(all_frames),
+            "duration_sec": round(len(all_frames) / float(fps), 1),
+        }
+
+
+def _synthesize_egyptian_audio(text: str, out_path: str, voice: str = "Mohamed", rate: str = "+5%") -> str:
+    """
+    Generate authentic Egyptian Arabic speech via VoiceTut-TTS (cached on NVMe),
+    falling back seamlessly to edge-tts if non-Arabic or VoiceTut unavailable.
+    """
+    has_arabic = any("\u0600" <= ch <= "\u06FF" for ch in text)
+    if has_arabic:
+        try:
+            from voicetut_tts import VoiceTutTTS
+            _free_gpu()
+            if not os.path.exists(os.path.join(VOICETUT_DIR, "config.json")):
+                from huggingface_hub import snapshot_download
+                os.makedirs(VOICETUT_DIR, exist_ok=True)
+                print("[DODO VOICE] Downloading VoiceTut-TTS Egyptian studio model (~1.2GB, one-time)...", flush=True)
+                snapshot_download("mohammedaly22/VoiceTut-TTS", local_dir=VOICETUT_DIR, ignore_patterns=["*.md", ".git*"])
+            tts = VoiceTutTTS.from_pretrained(VOICETUT_DIR)
+            v_low = str(voice or "").lower()
+            if "salma" in v_low or "female" in v_low or "asmaa" in v_low or "fatma" in v_low:
+                spk = "Asmaa"
+            else:
+                spk = "Mohamed"
+            wav_tmp = out_path if out_path.endswith(".wav") else (out_path + ".wav")
+            tts.synthesize(text=text, speaker=spk, speed=1.08, output=wav_tmp)
+            del tts
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            if out_path.endswith(".mp3") and wav_tmp != out_path:
+                subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-i", wav_tmp, "-c:a", "libmp3lame", "-b:a", "192k", out_path],
+                    check=True,
+                )
+            print(f"[DODO VOICE] VoiceTut Egyptian TTS OK (speaker={spk})", flush=True)
+            return spk
+        except Exception as e:
+            print(f"[DODO VOICE] VoiceTut fallback to neural TTS: {e}", flush=True)
+
+    edge_voice = voice if "-" in str(voice) else ("ar-EG-SalmaNeural" if "female" in str(voice).lower() or "asmaa" in str(voice).lower() else "ar-EG-ShakirNeural")
+    subprocess.run(
+        ["edge-tts", "--voice", edge_voice, f"--rate={rate}", "--text", text, "--write-media", out_path],
+        check=True,
+        timeout=60,
+    )
+    return edge_voice
+
+
+def _run_tts(inp: dict) -> dict:
+    """Authentic Egyptian Arabic (VoiceTut-TTS) / English neural voiceover."""
+    text = str(inp.get("text", "")).strip()
+    if not text:
+        return {"error": "text is required"}
+    voice = str(inp.get("voice", "Mohamed"))
+    rate = str(inp.get("rate", "+0%"))
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_mp3 = os.path.join(tmpdir, "vo.mp3")
+        used_voice = _synthesize_egyptian_audio(text, out_mp3, voice=voice, rate=rate)
+        return {
+            "audio_b64": base64.b64encode(Path(out_mp3).read_bytes()).decode("ascii"),
+            "content_type": "audio/mpeg",
+            "voice": used_voice,
+        }
+
+
+def _ensure_latentsync_weights():
+    """Auto-download ByteDance/LatentSync-1.5 (~3.5 GB) into NVMe volume once on first run."""
+    unet_pt = os.path.join(LATENTSYNC_CKPT, "latentsync_unet.pt")
+    whisper_pt = os.path.join(LATENTSYNC_CKPT, "whisper", "tiny.pt")
+    if os.path.exists(unet_pt) and os.path.exists(whisper_pt):
+        return
+    os.makedirs(LATENTSYNC_CKPT, exist_ok=True)
+    print("[DODO LIPSYNC] Downloading ByteDance/LatentSync-1.5 weights to NVMe (~3.5GB, one-time)...", flush=True)
+    from huggingface_hub import snapshot_download
+    snapshot_download(
+        "ByteDance/LatentSync-1.5",
+        local_dir=LATENTSYNC_CKPT,
+        ignore_patterns=["*.md", ".git*"],
+    )
+    print("[DODO LIPSYNC] ByteDance/LatentSync-1.5 weights READY!", flush=True)
+
+
+def _probe_duration(path: str, fallback: float = 8.0) -> float:
+    try:
+        pr = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", path],
+            capture_output=True, text=True, timeout=15,
+        )
+        v = float((pr.stdout or "").strip())
+        return v if v > 0 else fallback
+    except Exception:
+        return fallback
+
+
+def _run_talking_avatar(inp: dict) -> dict:
+    """
+    Egyptian UGC Talking Avatar & Singing Lip-Sync (ByteDance LatentSync 1.5 + optional Wan2.2 natural head motion):
+      - Input: image_url (or video_url) + either Egyptian text (edge-tts) OR audio_url (user voice / Dodo v1 song!)
+      - Output: 25fps H.264 MP4 with pixel-sharp Egyptian Arabic lip-sync!
+    """
+    import edge_tts
+
+    image_url = str(inp.get("image_url", "")).strip()
+    video_url = str(inp.get("video_url", "")).strip()
+    audio_url = str(inp.get("audio_url", "")).strip()
+    text = str(inp.get("text", "")).strip()
+    voice_gender = str(inp.get("voice_gender", "female")).lower()
+    voice = str(inp.get("voice", "ar-EG-SalmaNeural" if voice_gender == "female" else "ar-EG-ShakirNeural"))
+    animate_head = bool(inp.get("animate_head", True))
+    max_sec = max(4, min(30, int(inp.get("max_sec", 25))))
+
+    if not image_url and not video_url:
+        return {"error": "image_url or video_url is required"}
+    if not text and not audio_url:
+        return {"error": "text or audio_url is required"}
+
+    _ensure_latentsync_weights()
+    # Ensure LatentSync sees checkpoints symlinked at /workspace/LatentSync/checkpoints
+    ckpt_link = os.path.join(LATENTSYNC_ROOT, "checkpoints")
+    if os.path.islink(ckpt_link) or os.path.exists(ckpt_link):
+        if os.path.islink(ckpt_link):
+            os.unlink(ckpt_link)
+    if not os.path.exists(ckpt_link):
+        os.symlink(LATENTSYNC_CKPT, ckpt_link)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # 1. Prepare clean 16kHz mono WAV audio (either Egyptian TTS or downloaded song/voice)
+        audio_wav = os.path.join(tmpdir, "speech.wav")
+        raw_audio = os.path.join(tmpdir, "raw_audio.mp3")
         if audio_url:
-            req = urllib.request.Request(audio_url, headers={"User-Agent": "MRA-Dodo-Worker/1.0"})
-            with urllib.request.urlopen(req, timeout=45) as resp, open(src_path, "wb") as f:
+            req = urllib.request.Request(audio_url, headers={"User-Agent": "MRA-Dodo-Video/1.0"})
+            with urllib.request.urlopen(req, timeout=45) as resp, open(raw_audio, "wb") as f:
                 f.write(resp.read())
         else:
-            with open(src_path, "wb") as f:
-                f.write(base64.b64decode(audio_b64))
+            _synthesize_egyptian_audio(text, raw_audio, voice=voice, rate="+5%")
 
-        # Probe duration so all 4 MP3 stems stay safely under RunPod's 20MB JSON response limit
-        dur_sec = 180.0
-        try:
-            pr = subprocess.run(
-                ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", src_path],
-                capture_output=True, text=True, timeout=15,
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", raw_audio, "-t", str(max_sec), "-ar", "16000", "-ac", "1", audio_wav],
+            check=True,
+        )
+        audio_dur = min(float(max_sec), _probe_duration(audio_wav, 8.0))
+
+        # 2. Prepare 25fps base talking video (from user video OR Wan2.2-animated photo OR subtle zoom photo)
+        base_vid = os.path.join(tmpdir, "base_25fps.mp4")
+        if video_url:
+            raw_vid = os.path.join(tmpdir, "src_vid.mp4")
+            req = urllib.request.Request(video_url, headers={"User-Agent": "MRA-Dodo-Video/1.0"})
+            with urllib.request.urlopen(req, timeout=45) as resp, open(raw_vid, "wb") as f:
+                f.write(resp.read())
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-stream_loop", "-1", "-i", raw_vid,
+                    "-t", f"{audio_dur:.2f}",
+                    "-vf", "fps=25,scale=512:-2,format=yuv420p",
+                    "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "19",
+                    base_vid,
+                ],
+                check=True,
             )
-            val = float((pr.stdout or "").strip())
-            if val > 0:
-                dur_sec = val
-        except Exception:
-            pass
-        stem_br = "128k" if dur_sec > 150 else "160k"
+        else:
+            img = _load_pil_image({"image_url": image_url})
+            src_img_path = os.path.join(tmpdir, "portrait.jpg")
+            img.save(src_img_path, format="JPEG", quality=95)
 
-        sep_dir = os.path.join(tmpdir, "demucs_4stems")
-        print(f"[DODO STEMS] Separating 4 stems (dur={dur_sec:.1f}s, br={stem_br}) with Demucs htdemucs...", flush=True)
+            if animate_head:
+                try:
+                    # Generate 5s of natural lively head/eye/talking motion with Wan2.2 I2V
+                    pipe = _get_wan("wan_i2v")
+                    tw, th = (480, 832) if img.height >= img.width else (832, 480)
+                    wan_frames = pipe(
+                        image=img.resize((tw, th), Image.LANCZOS),
+                        prompt="Natural friendly person looking directly into smartphone camera talking warmly, subtle natural head nods, eye blinks, authentic live stream selfie lighting, steady camera",
+                        negative_prompt=DEFAULT_NEG,
+                        width=tw,
+                        height=th,
+                        num_frames=81,
+                        num_inference_steps=22,
+                        guidance_scale=4.5,
+                    ).frames[0]
+                    wan_raw = os.path.join(tmpdir, "wan_head.mp4")
+                    export_to_video(wan_frames, wan_raw, fps=16)
+                    # Ping-pong loop smoothly so there is never a jump cut for longer speeches!
+                    subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-v", "error",
+                            "-stream_loop", "-1", "-i", wan_raw,
+                            "-t", f"{audio_dur:.2f}",
+                            "-vf", "fps=25,format=yuv420p",
+                            "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "19",
+                            base_vid,
+                        ],
+                        check=True,
+                    )
+                except Exception as e:
+                    print(f"[DODO LIPSYNC] Wan head animation fallback to still portrait: {e}", flush=True)
+                    animate_head = False
+
+            if not animate_head or not os.path.exists(base_vid):
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-v", "error",
+                        "-loop", "1", "-i", src_img_path,
+                        "-t", f"{audio_dur:.2f}",
+                        "-vf", "scale=576:-2,fps=25,format=yuv420p",
+                        "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "19",
+                        base_vid,
+                    ],
+                    check=True,
+                )
+
+        # 3. Free Wan/FLUX VRAM before running ByteDance LatentSync 1.5
+        _unload_active()
+        synced_mp4 = os.path.join(tmpdir, "latentsync_out.mp4")
+        print(f"[DODO LIPSYNC] Running ByteDance LatentSync 1.5 ({audio_dur:.1f}s @ 25fps)...", flush=True)
         subprocess.run(
             [
-                sys.executable, "-m", "demucs",
-                "-n", "htdemucs",
-                "-d", "cuda",
-                "-o", sep_dir,
-                src_path,
+                "python3", "-m", "scripts.inference",
+                "--unet_config_path", "configs/unet/stage2.yaml",
+                "--inference_ckpt_path", os.path.join(LATENTSYNC_CKPT, "latentsync_unet.pt"),
+                "--inference_steps", "20",
+                "--guidance_scale", "1.5",
+                "--video_path", base_vid,
+                "--audio_path", audio_wav,
+                "--video_out_path", synced_mp4,
+            ],
+            cwd=LATENTSYNC_ROOT,
+            check=True,
+        )
+
+        # 4. Re-encode cleanly with faststart for instant browser/mobile playback
+        final_mp4 = os.path.join(tmpdir, "final_talking.mp4")
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-i", synced_mp4,
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", "-preset", "fast",
+                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                final_mp4,
             ],
             check=True,
         )
-        stems_out = {}
-        for stem_name in ("vocals", "drums", "bass", "other"):
-            found = glob.glob(os.path.join(sep_dir, "**", f"{stem_name}.wav"), recursive=True)
-            if not found:
-                continue
-            mp3_p = os.path.join(tmpdir, f"{stem_name}.mp3")
-            subprocess.run(
-                ["ffmpeg", "-y", "-v", "error", "-i", found[0], "-ac", "2", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", stem_br, mp3_p],
-                check=True,
-            )
-            stems_out[f"{stem_name}_b64"] = base64.b64encode(Path(mp3_p).read_bytes()).decode("ascii")
+        video_b64 = base64.b64encode(Path(final_mp4).read_bytes()).decode("ascii")
+        return {
+            "video_b64": video_b64,
+            "content_type": "video/mp4",
+            "duration_sec": round(audio_dur, 1),
+            "voice": voice if not audio_url else "custom_audio",
+        }
 
-        if not stems_out:
-            return {"error": "Demucs produced no stems"}
-        print(f"[DODO STEMS] Done! Returned {len(stems_out)} stems OK!", flush=True)
-        return {"stems": stems_out, "duration": dur_sec}
+
+def _cues_from_transcript_segments(segments: list, total_dur: float) -> list:
+    """Build real speech-grounded Motion-Graphics cues directly from Whisper segments if LLM JSON fails."""
+    if not segments:
+        return []
+    card_types = ["compare", "highlight", "stat_check", "chart", "price_cross"]
+    sfx_list = ["whoosh", "pop", "ding"]
+    # Group adjacent Whisper segments into 4-8 punchy beats
+    target_count = max(3, min(8, len(segments)))
+    step = max(1, len(segments) // target_count)
+    cues = []
+    for i in range(0, len(segments), step):
+        chunk = segments[i:i + step]
+        if not chunk:
+            continue
+        start_s = round(float(chunk[0]["start"]), 1)
+        end_s = round(min(total_dur, float(chunk[-1]["end"])), 1)
+        if end_s - start_s < 1.2:
+            end_s = round(min(total_dur, start_s + 2.5), 1)
+        full_txt = " ".join(s["text"].strip() for s in chunk).strip()
+        words = full_txt.split()
+        headline = " ".join(words[:5])[:40]
+        pill = " ".join(words[:2])[:22] if len(words) >= 2 else headline[:18]
+        sub_text = " ".join(words[5:13])[:46] if len(words) > 5 else full_txt[:46]
+        idx = len(cues)
+        cues.append({
+            "id": f"cue_{idx + 1}",
+            "startSec": start_s,
+            "endSec": end_s,
+            "headline": headline,
+            "pill": pill,
+            "cardType": card_types[idx % len(card_types)],
+            "leftText": " ".join(words[2:5])[:24] or headline[:20],
+            "rightText": " ".join(words[:2])[:24] or "الفكرة",
+            "mainBadge": "🔥" if idx % 2 == 0 else "100%",
+            "subText": sub_text,
+            "dimBackground": idx % 3 == 1,
+            "sfx": sfx_list[idx % len(sfx_list)],
+        })
+        if len(cues) >= 8:
+            break
+    return cues
+
+
+def _run_analyze_video_montage(inp: dict) -> dict:
+    """
+    100% Self-Hosted Egyptian Arabic Speech-to-Motion-Graphics Director (Zero External APIs!):
+      1. faster-whisper (large-v3-turbo) transcribes the uploaded video's real speech with timestamps.
+      2. Qwen2.5-3B-Instruct (local open-source LLM) converts the real transcript into timed Arabic Motion-Graphics Cards.
+    """
+    from faster_whisper import WhisperModel
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    video_url = str(inp.get("video_url", "")).strip()
+    script_hint = str(inp.get("script_hint", "")).strip()
+    if not video_url:
+        return {"error": "video_url is required"}
+
+    _unload_active()
+    os.makedirs(WHISPER_DIR, exist_ok=True)
+    os.makedirs(QWEN_DIR, exist_ok=True)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        raw_vid = os.path.join(tmpdir, "input.mp4")
+        wav_path = os.path.join(tmpdir, "speech.wav")
+        req = urllib.request.Request(video_url, headers={"User-Agent": "MRA-Dodo-Video/1.0"})
+        with urllib.request.urlopen(req, timeout=60) as resp, open(raw_vid, "wb") as f:
+            f.write(resp.read())
+
+        total_dur = _probe_duration(raw_vid, 30.0)
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", raw_vid, "-vn", "-ac", "1", "-ar", "16000", "-t", "180", wav_path],
+            check=True,
+        )
+
+        # 1) Self-Hosted faster-whisper (large-v3-turbo — super fast & accurate on Egyptian Arabic!)
+        print("[DODO MONTAGE AI] Loading self-hosted Whisper large-v3-turbo...", flush=True)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        compute_type = "float16" if device == "cuda" else "int8"
+        whisper_model = WhisperModel(
+            "large-v3-turbo",
+            device=device,
+            compute_type=compute_type,
+            download_root=WHISPER_DIR,
+        )
+        seg_iter, info = whisper_model.transcribe(
+            wav_path,
+            beam_size=3,
+            vad_filter=True,
+            vad_parameters=dict(min_silence_duration_ms=400),
+        )
+        segments = []
+        for seg in seg_iter:
+            txt = (seg.text or "").strip()
+            if txt:
+                segments.append({
+                    "start": round(float(seg.start), 2),
+                    "end": round(float(seg.end), 2),
+                    "text": txt,
+                })
+        detected_lang = getattr(info, "language", "ar")
+        full_transcript = " ".join(s["text"] for s in segments).strip()
+        print(f"[DODO MONTAGE AI] Whisper transcribed {len(segments)} segments (lang={detected_lang})", flush=True)
+
+        del whisper_model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        if not segments:
+            return {
+                "transcript": "",
+                "cues": [],
+                "duration_sec": round(total_dur, 1),
+                "language": detected_lang,
+                "used_ai": True,
+                "engine": "MRA AI Studio",
+                "note": "لم يتم اكتشاف كلام واضح في الفيديو",
+            }
+
+        # 2) Self-Hosted Qwen2.5-3B-Instruct -> Designs real Motion-Graphics Cards from the transcript!
+        cues = []
+        try:
+            qwen_ready = (
+                os.path.exists(os.path.join(QWEN_DIR, "config.json"))
+                and os.path.exists(os.path.join(QWEN_DIR, "model-00001-of-00002.safetensors"))
+                and os.path.exists(os.path.join(QWEN_DIR, "model-00002-of-00002.safetensors"))
+            )
+            if not qwen_ready:
+                print("[DODO MONTAGE AI] Downloading self-hosted Qwen2.5-3B-Instruct to NVMe (one-time)...", flush=True)
+                from huggingface_hub import snapshot_download
+                snapshot_download("Qwen/Qwen2.5-3B-Instruct", local_dir=QWEN_DIR, ignore_patterns=["*.md", ".git*"])
+            qwen_src = QWEN_DIR
+
+            print("[DODO MONTAGE AI] Running self-hosted Qwen2.5 Motion-Graphics Director...", flush=True)
+            tokenizer = AutoTokenizer.from_pretrained(qwen_src)
+            llm = AutoModelForCausalLM.from_pretrained(
+                qwen_src,
+                torch_dtype=torch.bfloat16 if device == "cuda" else torch.float32,
+                device_map="auto" if device == "cuda" else None,
+            )
+
+            timeline_lines = "\n".join(
+                f"[{s['start']:.1f}s - {s['end']:.1f}s]: {s['text']}" for s in segments[:45]
+            )
+            system_msg = (
+                "You are an expert Egyptian Viral Reels Motion-Graphics Director. "
+                "Read the timestamped speech transcript carefully and output ONLY a valid JSON object "
+                'with key "cues" containing 4 to 8 short, punchy Motion-Graphics cards synced to the EXACT timestamps '
+                "and using ONLY the real topics and words spoken in the transcript (in the same language as the speaker, e.g. Egyptian Arabic). "
+                "NEVER invent unrelated topics. Keep headline <= 5 words, pill <= 3 words, subText <= 8 words.\n"
+                "Each cue must have: id, startSec (number), endSec (number), headline, pill, "
+                'cardType (one of: "compare", "price_cross", "stat_check", "chart", "highlight"), '
+                'leftText, rightText, mainBadge, subText, dimBackground (boolean), sfx (one of: "whoosh", "pop", "ding").'
+            )
+            user_msg = f"Total video duration: {total_dur:.1f}s.\n"
+            if script_hint:
+                user_msg += f"Creator hint: {script_hint[:400]}\n"
+            user_msg += f"Transcript:\n{timeline_lines}\n\nReturn strictly valid JSON only."
+
+            messages = [
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": user_msg},
+            ]
+            prompt_text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            inputs = tokenizer([prompt_text], return_tensors="pt").to(llm.device)
+            with torch.no_grad():
+                out_ids = llm.generate(
+                    **inputs,
+                    max_new_tokens=1400,
+                    temperature=0.3,
+                    do_sample=True,
+                )
+            gen_ids = out_ids[0][inputs.input_ids.shape[1]:]
+            raw_out = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+
+            del llm, tokenizer
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            # Extract JSON object from model output
+            m = re.search(r"\{[\s\S]*\}", raw_out)
+            if m:
+                parsed = json.loads(m.group(0))
+                raw_cues = parsed.get("cues", [])
+                if isinstance(raw_cues, list) and len(raw_cues) > 0:
+                    for idx, c in enumerate(raw_cues[:10]):
+                        s_sec = max(0.0, min(total_dur - 0.5, float(c.get("startSec", 0))))
+                        e_sec = max(s_sec + 1.0, min(total_dur, float(c.get("endSec", s_sec + 4.0))))
+                        ct = str(c.get("cardType", "highlight"))
+                        if ct not in ("compare", "price_cross", "stat_check", "chart", "highlight"):
+                            ct = "highlight"
+                        sf = str(c.get("sfx", "pop"))
+                        if sf not in ("whoosh", "pop", "ding"):
+                            sf = "pop"
+                        cues.append({
+                            "id": str(c.get("id") or f"cue_{idx + 1}"),
+                            "startSec": round(s_sec, 1),
+                            "endSec": round(e_sec, 1),
+                            "headline": str(c.get("headline", ""))[:42],
+                            "pill": str(c.get("pill", ""))[:24],
+                            "cardType": ct,
+                            "leftText": str(c.get("leftText", ""))[:28],
+                            "rightText": str(c.get("rightText", ""))[:28],
+                            "mainBadge": str(c.get("mainBadge", ""))[:14],
+                            "subText": str(c.get("subText", ""))[:48],
+                            "dimBackground": bool(c.get("dimBackground", False)),
+                            "sfx": sf,
+                        })
+        except Exception as llm_err:
+            print(f"[DODO MONTAGE AI] Qwen director fallback to Whisper segments: {llm_err}", flush=True)
+
+        if not cues:
+            cues = _cues_from_transcript_segments(segments, total_dur)
+
+        return {
+            "transcript": full_transcript[:1200],
+            "cues": cues,
+            "duration_sec": round(total_dur, 1),
+            "language": detected_lang,
+            "used_ai": True,
+            "engine": "MRA AI Studio",
+        }
+
+
+def _run_motion_plan(inp: dict) -> dict:
+    """
+    Self-hosted Qwen2.5-3B-Instruct Egyptian Motion-Graphics Storyboard Director.
+    Generates 4-5 deeply topic-specific scenes (hero, steps, comparison, stats, cta)
+    with natural Egyptian Arabic narration and real subject-matter details.
+    """
+    import re
+    import json
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    topic = str(inp.get("topic", "")).strip()
+    if not topic:
+        return {"error": "topic is required"}
+    scene_count = max(3, min(6, int(inp.get("sceneCount", 5))))
+    is_ar = any("\u0600" <= ch <= "\u06FF" for ch in topic)
+
+    _unload_active()
+    os.makedirs(QWEN_DIR, exist_ok=True)
+    qwen_ready = (
+        os.path.exists(os.path.join(QWEN_DIR, "config.json"))
+        and os.path.exists(os.path.join(QWEN_DIR, "model-00001-of-00002.safetensors"))
+        and os.path.exists(os.path.join(QWEN_DIR, "model-00002-of-00002.safetensors"))
+    )
+    if not qwen_ready:
+        from huggingface_hub import snapshot_download
+        snapshot_download("Qwen/Qwen2.5-3B-Instruct", local_dir=QWEN_DIR, ignore_patterns=["*.md", ".git*"])
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    tokenizer = AutoTokenizer.from_pretrained(QWEN_DIR)
+    llm = AutoModelForCausalLM.from_pretrained(
+        QWEN_DIR,
+        torch_dtype=torch.bfloat16 if device == "cuda" else torch.float32,
+        device_map="auto" if device == "cuda" else None,
+    )
+
+    lang_rule = (
+        "Write ALL titles, badges, bullets, labels, and spoken narration in natural, engaging Egyptian Arabic (عامية مصرية محترفة ومفهومة). "
+        "NEVER use generic filler like 'حدد هدفك' or 'استخدم أدوات ذكية' — give REAL, concrete, accurate facts, tools, steps, and numbers strictly about the user's topic!"
+        if is_ar
+        else "Write ALL titles, badges, bullets, labels, and spoken narration in punchy English. Give REAL, concrete, accurate facts, tools, steps, and numbers strictly about the user's topic!"
+    )
+
+    system_msg = (
+        "You are an expert Viral Motion-Graphics & Explainer Video Director. "
+        f"{lang_rule}\n"
+        f'Return ONLY a valid JSON object with key "scenes" containing exactly {scene_count} scenes.\n'
+        "Use a strong visual sequence: scene 1 visualType='hero', scene 2 visualType='steps', "
+        "scene 3 visualType='comparison', scene 4 visualType='stats', scene 5 visualType='cta'.\n"
+        "Each scene MUST have:\n"
+        '- id: "m1".."m5"\n'
+        '- visualType: one of "hero" | "steps" | "comparison" | "stats" | "cta"\n'
+        "- badge: short 2-4 word pill\n"
+        "- title: punchy 3-7 word headline specific to the topic\n"
+        "- subtitle: 4-10 word supporting line specific to the topic\n"
+        "- bullets: array of 2-3 concrete, topic-specific short points (for comparison: [old/wrong way about this topic, smart/right way about this topic])\n"
+        "- leftLabel: (for comparison) short label with ❌\n"
+        "- rightLabel: (for comparison) short label with ✅\n"
+        "- statValue: (for stats) short metric like '90%' or '3x' or '6 شهور'\n"
+        "- statLabel: (for stats) what the metric measures for this topic\n"
+        '- bars: (for stats) array of 3 objects [{"label": "...", "value": 85}, ...] specific to this topic\n'
+        "- narration: 1-2 natural spoken sentences (15-28 words) specifically teaching/presenting THIS scene's content\n"
+        "- durationSec: number between 4.5 and 7.0"
+    )
+    user_msg = f"Create a {scene_count}-scene Motion Graphics explainer storyboard strictly about: {topic}\nReturn ONLY valid JSON."
+
+    messages = [
+        {"role": "system", "content": system_msg},
+        {"role": "user", "content": user_msg},
+    ]
+    prompt_text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    inputs = tokenizer([prompt_text], return_tensors="pt").to(llm.device)
+    with torch.no_grad():
+        out_ids = llm.generate(**inputs, max_new_tokens=1600, temperature=0.45, do_sample=True)
+    gen_ids = out_ids[0][inputs.input_ids.shape[1]:]
+    raw_out = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+
+    del llm, tokenizer
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    m = re.search(r"\{[\s\S]*\}", raw_out)
+    if not m:
+        return {"error": "AI planner returned invalid JSON"}
+    parsed = json.loads(m.group(0))
+    raw_scenes = parsed.get("scenes", [])
+    valid_types = ("hero", "steps", "comparison", "stats", "cta")
+    cleaned = []
+    for idx, sc in enumerate(raw_scenes[:scene_count]):
+        vt = str(sc.get("visualType", valid_types[min(idx, len(valid_types) - 1)]))
+        if vt not in valid_types:
+            vt = valid_types[min(idx, len(valid_types) - 1)]
+        bullets = sc.get("bullets") or []
+        if not isinstance(bullets, list):
+            bullets = [str(bullets)]
+        bars = sc.get("bars") or []
+        if not isinstance(bars, list):
+            bars = []
+        cleaned.append({
+            "id": str(sc.get("id") or f"m{idx + 1}"),
+            "visualType": vt,
+            "badge": str(sc.get("badge", ""))[:36],
+            "title": str(sc.get("title", topic[:40]))[:70],
+            "subtitle": str(sc.get("subtitle", ""))[:95],
+            "bullets": [str(b)[:85] for b in bullets[:3] if str(b).strip()],
+            "leftLabel": str(sc.get("leftLabel", ""))[:32] if sc.get("leftLabel") else None,
+            "rightLabel": str(sc.get("rightLabel", ""))[:32] if sc.get("rightLabel") else None,
+            "statValue": str(sc.get("statValue", ""))[:18] if sc.get("statValue") else None,
+            "statLabel": str(sc.get("statLabel", ""))[:55] if sc.get("statLabel") else None,
+            "bars": [
+                {"label": str(b.get("label", ""))[:26], "value": max(10, min(100, int(b.get("value", 80))))}
+                for b in bars[:3]
+                if isinstance(b, dict)
+            ] if bars else None,
+            "narration": str(sc.get("narration", ""))[:280],
+            "durationSec": max(4.0, min(9.0, float(sc.get("durationSec", 5.5)))),
+        })
+    if not cleaned:
+        return {"error": "No scenes generated"}
+    return {"scenes": cleaned, "used_ai": True}
 
 
 def handler(event):
     inp = event.get("input", {})
-    if inp.get("task") == "separate_stems":
-        return _handle_separate_stems(inp)
-    _init_models()
-    style = inp.get("style", "Egyptian Arabic Pop")
-    lyrics = inp.get("lyrics", "")
-    vocal_type = inp.get("vocal_type", "male")
-    duration_sec = int(inp.get("duration_sec", 150))
-    steps = int(inp.get("steps", 50))
-    bitrate = inp.get("bitrate", "320k")
-    cover_strength = float(inp.get("cover_strength", 0.55))
-    ref_b64 = inp.get("ref_audio_b64", "")
-    ref_url = inp.get("ref_audio_url", "")
-    studio_voice = inp.get("studio_voice", "none")
-    voice_ref_b64 = inp.get("voice_ref_b64", "")
-    voice_ref_url = inp.get("voice_ref_url", "")
-    semi_tone_shift = int(inp.get("semi_tone_shift", 0))
-    batch_size = max(1, min(2, int(inp.get("batch_size", 1))))
-
-    has_ref_audio = bool(ref_url or ref_b64)
-    # Strip zero-width chars and any "Exclude:" / "Negative:" block BEFORE LoRA routing or sending to ACE-Step!
-    # (ACE-Step treats every word in caption as a POSITIVE instruction, so "Exclude: Mahraganat, rap" previously
-    # triggered mahraganat_lora AND injected rap/mahraganat into romantic songs!)
-    raw_style = re.sub(r"[\u200b-\u200f\ufeff]", "", str(style or "")).strip()
-    clean_pos_style = re.split(r"(?i)\b(?:exclude|negative(?:\s+prompt)?|avoid|no\s+style)\s*[:：]|بدون\s*[:：]", raw_style, maxsplit=1)[0].strip(" ,\n\r\t")
-    if not clean_pos_style:
-        clean_pos_style = "Egyptian Arabic Pop"
-    full_style = f"{clean_pos_style}, {vocal_type} vocals" if vocal_type != "instrumental" else f"{clean_pos_style}, instrumental"
-
-    clean_lyrics = re.sub(r"[\u200b-\u200f\ufeff]", "", str(lyrics or "")).strip()
-    # Remove [End] tag and non-structural descriptive bracket lines (e.g. [soft oud pluck, subtle riser...])
-    # that confuse the DiT vocal aligner in cover/remix mode; keep standard section tags!
-    _struct_re = re.compile(
-        r"^\[\s*(?:intro|verse|pre-?chorus|chorus|hook|bridge|outro|drop|break|solo|instrumental|mawwal|refrain)\b",
-        re.I,
-    )
-    cleaned_lines = []
-    for _ln in clean_lyrics.splitlines():
-        _s = _ln.strip()
-        if not _s:
-            continue
-        if re.match(r"^\[\s*end\s*\]$", _s, re.I):
-            continue
-        if _s.startswith("[") and _s.endswith("]") and not _struct_re.match(_s):
-            continue
-        cleaned_lines.append(_s)
-    clean_lyrics = "\n".join(cleaned_lines).strip()
-    ly = "[Instrumental]" if vocal_type == "instrumental" else (clean_lyrics if clean_lyrics else ("" if has_ref_audio else "[Verse]\nDodo Model v1"))
-    has_ar = bool(re.search(r"[\u0600-\u06FF]", ly))
-    sl = full_style.lower()
-    is_eg = has_ar or any(k in sl for k in ("egypt", "shaabi", "trap", "arabic", "mahragan", "maqam", "oriental"))
-    is_electronic_club = any(k in sl for k in ("afro-house", "house", "edm", "techno", "synthwave")) and not any(k in sl for k in ("arabic", "oriental", "egypt", "oud", "violin", "maqam"))
-    is_duet = "duet" in sl
-    is_female = ("female" in sl) and not is_duet
-    # Separate street Mizmar/Moled Mahraganat (mahraganat_lora) from clean commercial Pop-Trap/Shaabi (final_lora)
-    wants_mahraganat = any(k in sl for k in (
-        "mahragan", "mizmar", "chipsy", "moled", "moulid", "morshedy", "kabonga",
-        "مهرجان", "مزمار", "مولد", "كابونجا", "مرشدي", "شيبسي", "اورج"
-    ))
-
-    # In cover/remix mode, use gentler LoRA scale (0.60) so LoRA enhances Egyptian vocals without fighting reference latents
-    _eg_scale = 0.60 if has_ref_audio else 0.85
-    if is_electronic_club and not wants_mahraganat:
-        # Pure Club / Afro-House / Lo-Fi production without Shaabi LoRA fighting the genre
-        _ensure_lora("none", 0.0)
-    elif is_eg:
-        if is_female:
-            _ensure_lora("female_lora", _eg_scale)
-            clean_style = re.sub(r"\b(male|man|rapper)\b", "", full_style, flags=re.I)
-            clean_style = re.sub(r"\s*,\s*,+", ", ", clean_style).strip(" ,")
-            full_style = f"solo female woman singer, clear high-pitched soprano feminine vocals, NO male voice, egyptian_female_shaabi, {clean_style}"
-            ly = re.sub(r"\[(Intro|Verse\s*\d*|Pre-Chorus|Chorus|Bridge|Outro)\]", r"[\1 - Female Vocal]", ly, flags=re.I)
-        elif is_duet:
-            if wants_mahraganat:
-                _ensure_lora("mahraganat_lora", 0.55 if has_ref_audio else 0.60)
-                clean_style = re.sub(r"egyptian_shaabi_trap\s*,?\s*", "", full_style, flags=re.I)
-                full_style = f"egyptian_mahraganat_2026, energetic vocal duet between female woman singer and male mahraganat singer, alternating woman and man vocals, {clean_style}"
-            else:
-                _ensure_lora("female_lora", _eg_scale)
-                full_style = f"vocal duet between female soprano woman singer and male singer, alternating woman and man vocals, egyptian_female_shaabi, {full_style}"
-            sec_idx = [0]
-            def _tag_duet(m):
-                sec = m.group(1)
-                if "chorus" in sec.lower():
-                    return f"[{sec} - Female and Male Duet]"
-                role = "Female Vocal" if sec_idx[0] % 2 == 0 else "Male Vocal"
-                sec_idx[0] += 1
-                return f"[{sec} - {role}]"
-            ly = re.sub(r"\[(Intro|Verse\s*\d*|Pre-Chorus|Chorus|Bridge|Outro)\]", _tag_duet, ly, flags=re.I)
-        elif wants_mahraganat:
-            _ensure_lora("mahraganat_lora", 0.55 if has_ref_audio else 0.60)
-            full_style = re.sub(r"egyptian_shaabi_trap\s*,?\s*", "", full_style, flags=re.I)
-            if "egyptian_mahraganat_2026" not in full_style.lower():
-                full_style = f"egyptian_mahraganat_2026, {full_style}"
-        elif any(k in sl for k in ("maqam", "tarab", "hijaz", "rast", "saba", "bayati", "kurd", "مقام", "طرب", "موال", "رسمي", "كلاسيك")):
-            _ensure_lora("maqamat_lora", _eg_scale)
-        else:
-            # Clean commercial Egyptian Pop, Trap, Shaabi, Oriental Remix -> final_lora for crystal-clear Arabic pronunciation
-            _ensure_lora("final_lora", _eg_scale)
-    else:
-        _ensure_lora("none", 0.0)
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        ref_path = ""
-        if ref_url:
-            ref_path = os.path.join(tmpdir, "ref.mp3")
-            print(f"[DODO REMIX] Downloading reference audio from URL...", flush=True)
-            req = urllib.request.Request(ref_url, headers={"User-Agent": "MRA-Dodo-Worker/1.0"})
-            with urllib.request.urlopen(req, timeout=45) as resp, open(ref_path, "wb") as f:
-                f.write(resp.read())
-        elif ref_b64:
-            ref_path = os.path.join(tmpdir, "ref.mp3")
-            with open(ref_path, "wb") as f:
-                f.write(base64.b64decode(ref_b64))
-
-        lang = "ar" if has_ar else "en"
-        pkw = dict(
-            task_type="cover" if ref_path else "text2music",
-            caption=full_style,
-            lyrics=ly,
-            vocal_language=lang,
-            cot_vocal_language=lang,
-            duration=float(duration_sec),
-            inference_steps=steps,
-            guidance_scale=8.0,
-            thinking=not bool(ref_path),
-            use_cot_language=False,
-        )
-        orig_vocals_wav = ""
-        dj_vocal_lock = False
-        if ref_path:
-            has_new_lyrics = bool(clean_lyrics) and vocal_type != "instrumental"
-            gen_fields = getattr(GenerationParams, "__dataclass_fields__", {})
-            # Lower CFG slightly in cover mode (6.5 vs 8.0) to eliminate vocal stuttering & distortion
-            pkw["guidance_scale"] = 6.5
-
-            if has_new_lyrics:
-                # NEW LYRICS REMIX:
-                # Feed the FULL original song (NOT a hollow Demucs stem!) so ACE-Step's 5Hz semantic encoder
-                # gets the real beat, groove, and melody contour, AND use moderate audio_cover_strength (0.35-0.55)
-                # so the first ~45% of denoising steps capture the original vibe and the remaining ~55% cleanly
-                # render the NEW Arabic lyrics and NEW instruments with ZERO stuttering or old-singer clash!
-                pkw["src_audio"] = ref_path
-                eff_cover = round(max(0.30, min(0.55, cover_strength * 0.78)), 2)
-                pkw["audio_cover_strength"] = eff_cover
-                if "cover_noise_strength" in gen_fields:
-                    pkw["cover_noise_strength"] = 0.0
-                print(f"[DODO REMIX] New-lyrics remix: full ref_path + audio_cover_strength={eff_cover}, guidance_scale=6.5", flush=True)
-            else:
-                # DJ VOCAL-LOCK REMIX (no new lyrics) or INSTRUMENTAL REMIX:
-                # Separate 4 stems: strip old drums so new beat never clashes, and keep original vocals for DJ Remix!
-                no_drums_wav, _bass_other_wav, orig_vocals_wav = _prepare_remix_stems(ref_path, tmpdir)
-                pkw["src_audio"] = no_drums_wav
-                eff_cover = round(max(0.45, min(0.75, cover_strength)), 2)
-                pkw["audio_cover_strength"] = eff_cover
-                if "cover_noise_strength" in gen_fields:
-                    pkw["cover_noise_strength"] = round(max(0.0, min(0.35, (cover_strength - 0.35) * 0.5)), 2)
-
-                # DJ Vocal-Lock Mode: when user uploads a full song with vocals & leaves lyrics empty (not instrumental),
-                # generate a 100% pure instrumental new arrangement locked to the original song, then overlay the
-                # crystal-clear original singer's vocals on top!
-                if orig_vocals_wav and vocal_type != "instrumental":
-                    dj_vocal_lock = True
-                    pkw["lyrics"] = "[Instrumental]"
-                    pkw["caption"] = f"{full_style}, pure instrumental beat and new arrangement, no vocals, no singing"
-                    print(f"[DODO DJ REMIX] DJ Vocal-Lock active (cover_strength={eff_cover}): generating pure instrumental remix bed for original singer!", flush=True)
-
-        out_dir = os.path.join(tmpdir, "out")
-        os.makedirs(out_dir, exist_ok=True)
-        try:
-            res = generate_music(dit, llm, GenerationParams(**pkw), GenerationConfig(batch_size=batch_size, audio_format="wav"), save_dir=out_dir)
-            wavs = sorted(glob.glob(os.path.join(out_dir, "**", "*.wav"), recursive=True))
-        except torch.cuda.OutOfMemoryError:
-            print("[DODO BATCH] OOM on batch_size=2, falling back to 2x sequential batch_size=1 on same worker...", flush=True)
-            torch.cuda.empty_cache()
-            wavs = []
-            for seq_i in range(batch_size):
-                seq_dir = os.path.join(out_dir, f"seq_{seq_i}")
-                os.makedirs(seq_dir, exist_ok=True)
-                res = generate_music(dit, llm, GenerationParams(**pkw), GenerationConfig(batch_size=1, audio_format="wav"), save_dir=seq_dir)
-                wavs.extend(sorted(glob.glob(os.path.join(seq_dir, "**", "*.wav"), recursive=True)))
-
-        if not wavs:
-            return {"error": f"Generation failed: {res}"}
-
-        target_voice = ""
-        if vocal_type != "instrumental" and not is_duet:
-            target_voice = _resolve_studio_voice(studio_voice, voice_ref_b64, tmpdir, voice_ref_url)
-
-        # Keep RunPod JSON response strictly under 20MB when returning 2 tracks
-        eff_bitrate = bitrate
-        if len(wavs) > 1 and bitrate == "320k":
-            if duration_sec > 210:
-                eff_bitrate = "192k"
-            elif duration_sec > 150:
-                eff_bitrate = "256k"
-
-        filt = (
-            "highpass=f=28,"
-            "equalizer=f=60:t=q:w=1.2:g=3.2,"
-            "equalizer=f=250:t=q:w=1.4:g=-1.0,"
-            "equalizer=f=3400:t=q:w=1.5:g=2.2,"
-            "equalizer=f=11000:t=q:w=1.0:g=2.2,"
-            "acompressor=threshold=-13dB:ratio=2.8:attack=8:release=110:makeup=2,"
-            "loudnorm=I=-10.5:TP=-1.0:LRA=7"
-        )
-        tracks_b64 = []
-        vc_applied_any = False
-        for idx, raw_wav in enumerate(wavs[:batch_size]):
-            final_wav = raw_wav
-            track_tmp = os.path.join(tmpdir, f"trk_{idx}")
-            os.makedirs(track_tmp, exist_ok=True)
-            if dj_vocal_lock and orig_vocals_wav:
-                # Overlay 100% real original singer's vocals onto the brand new instrumental remix beat!
-                final_wav = _mix_dj_remix_vocals(final_wav, orig_vocals_wav, track_tmp)
-            elif target_voice:
-                converted = _apply_human_voice_conversion(final_wav, target_voice, track_tmp, semi_tone_shift)
-                if converted != final_wav:
-                    vc_applied_any = True
-                final_wav = converted
-
-            out_mp3 = os.path.join(tmpdir, f"mastered_{idx}.mp3")
-            # Keep long remixes/songs comfortably under RunPod's 20MB JSON response limit
-            mp3_br = "192k" if (duration_sec > 140 or has_ref_audio) else eff_bitrate
-            subprocess.run(
-                ["ffmpeg", "-y", "-v", "error", "-i", final_wav, "-af", filt, "-ac", "2", "-ar", "48000", "-c:a", "libmp3lame", "-b:a", mp3_br, out_mp3],
-                check=True,
-            )
-            tracks_b64.append(base64.b64encode(Path(out_mp3).read_bytes()).decode("ascii"))
-
-        # Never duplicate tracks_b64[0] in audio_b64 (acestep.ts reads tracks_b64 first; avoids >20MB RunPod limit on 3-4min remixes!)
-        return {
-            "tracks_b64": tracks_b64,
-            "count": len(tracks_b64),
-            "content_type": "audio/mpeg",
-            "lora_used": current_lora_mode,
-            "studio_voice_applied": vc_applied_any,
-        }
+    task = str(inp.get("task", "text2video")).lower()
+    if task == "text2image":
+        return _run_text2image(inp)
+    if task == "image2video":
+        return _run_video(inp, is_i2v=True)
+    if task == "text2video":
+        return _run_video(inp, is_i2v=False)
+    if task == "talking_avatar":
+        return _run_talking_avatar(inp)
+    if task == "analyze_video_montage":
+        return _run_analyze_video_montage(inp)
+    if task == "motion_plan":
+        return _run_motion_plan(inp)
+    if task == "tts":
+        return _run_tts(inp)
+    return {"error": f"Unknown task: {task}"}
 
 
 if __name__ == "__main__":
