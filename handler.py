@@ -127,14 +127,21 @@ def _patch_decoder_batch_guard():
             hs = kwargs.get("hidden_states", args[0] if len(args) > 0 else None)
             if hs is not None and hasattr(hs, "shape"):
                 b = hs.shape[0]
-                if "context_latents" in kwargs and kwargs["context_latents"] is not None:
-                    ctx = kwargs["context_latents"]
-                    if hasattr(ctx, "shape") and ctx.shape[0] != b:
-                        if ctx.shape[0] > b:
-                            kwargs["context_latents"] = ctx[:b]
+                for k in (
+                    "context_latents",
+                    "encoder_hidden_states",
+                    "encoder_attention_mask",
+                    "attention_mask",
+                    "timestep",
+                    "timestep_r",
+                ):
+                    t = kwargs.get(k)
+                    if t is not None and hasattr(t, "shape") and t.ndim >= 1 and t.shape[0] != b:
+                        if t.shape[0] > b:
+                            kwargs[k] = t[:b]
                         else:
-                            rep = (b + ctx.shape[0] - 1) // ctx.shape[0]
-                            kwargs["context_latents"] = ctx.repeat(rep, *([1] * (ctx.ndim - 1)))[:b]
+                            rep = (b + t.shape[0] - 1) // t.shape[0]
+                            kwargs[k] = t.repeat(rep, *([1] * (t.ndim - 1)))[:b]
             return orig_fwd(*args, **kwargs)
 
         dec.forward = _guarded_forward
