@@ -151,35 +151,28 @@ def _patch_decoder_batch_guard():
         print(f"[DODO] Decoder guard note: {e}", flush=True)
 
 
-def _patch_acestep_non_cover_bug():
+def _heal_sft_modeling_file():
     """
-    Fix upstream ACE-Step 1.5 SFT bug in modeling_acestep_v15_base.py where `audio_cover_strength < 1.0`
-    repeatedly doubles `encoder_hidden_states_non_cover` on every denoising step >= cover_steps (1->2->4->...->512 -> OOM!).
+    Restore pristine modeling_acestep_v15_base.py from container SSD (/workspace/ACE-Step-1.5)
+    into the persistent volume & clear cached transformers_modules if previously patched/corrupted.
     """
-    search_roots = ["/workspace/hf_cache", CKPT, CODE_ROOT]
-    patched_any = 0
-    for root in search_roots:
-        if not os.path.exists(root):
-            continue
-        for py_path in glob.glob(os.path.join(root, "**", "modeling_acestep_v15_base.py"), recursive=True):
-            try:
-                src = Path(py_path).read_text(encoding="utf-8")
-                if "mra_non_cover_guard" in src:
-                    continue
-                # Guard any `if do_cfg_guidance:` / `if do_classifier_free_guidance:` immediately before
-                # `encoder_hidden_states_non_cover = torch.cat(` so it only concatenates ONCE!
-                new_src, n = re.subn(
-                    r"(if\s+(do_cfg_guidance|do_classifier_free_guidance)\s*:)(\s*\n\s*encoder_hidden_states_non_cover\s*=\s*torch\.cat\()",
-                    r"if \2 and encoder_hidden_states_non_cover.shape[0] < encoder_hidden_states.shape[0]:  # mra_non_cover_guard\3",
-                    src,
-                )
-                if n > 0:
-                    Path(py_path).write_text(new_src, encoding="utf-8")
-                    patched_any += 1
-                    print(f"[DODO] Patched upstream non-cover CFG doubling bug ({n}x) in {py_path}", flush=True)
-            except Exception as e:
-                print(f"[DODO] Non-cover patch note for {py_path}: {e}", flush=True)
-    return patched_any
+    clean_src = os.path.join(CODE_ROOT, "acestep", "models", "sft", "modeling_acestep_v15_base.py")
+    vol_dst = os.path.join(CKPT, "acestep-v15-sft", "modeling_acestep_v15_base.py")
+    try:
+        if os.path.exists(clean_src) and os.path.exists(os.path.dirname(vol_dst)):
+            needs_restore = not os.path.exists(vol_dst)
+            if not needs_restore:
+                cur = Path(vol_dst).read_text(encoding="utf-8", errors="ignore")
+                if "mra_non_cover_guard" in cur or "class AceStepConditionGenerationModel" not in cur:
+                    needs_restore = True
+            if needs_restore:
+                shutil.copyfile(clean_src, vol_dst)
+                print(f"[DODO] Restored clean modeling_acestep_v15_base.py -> {vol_dst}", flush=True)
+        cache_mod_dir = "/workspace/hf_cache/modules/transformers_modules/acestep_hyphen_v15_hyphen_sft"
+        if os.path.exists(cache_mod_dir):
+            shutil.rmtree(cache_mod_dir, ignore_errors=True)
+    except Exception as e:
+        print(f"[DODO] Heal note: {e}", flush=True)
 
 
 def _init_models():
@@ -187,7 +180,7 @@ def _init_models():
     if dit is not None and llm is not None:
         return
     _ensure_loras_downloaded()
-    _patch_acestep_non_cover_bug()
+    _heal_sft_modeling_file()
     # Load 4B LM FIRST while GPU has full 22+ GB free (avoids FP32->BF16 22.1GB peak OOM on 22GB 4090s!)
     llm = LLMHandler()
     msg2, ok2 = llm.initialize(checkpoint_dir=CKPT, lm_model_path="acestep-5Hz-lm-4B", backend="pt", device="cuda", offload_to_cpu=False)
