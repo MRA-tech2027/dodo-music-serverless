@@ -110,6 +110,40 @@ def _ensure_lora(mode: str, scale: float):
         dit.set_lora_scale(scale)
 
 
+def _patch_decoder_batch_guard():
+    """Guard against ACE-Step 1.5 SFT cover-mode CFG double-batching of context_latents (4 vs 2 / 8 vs 4)."""
+    try:
+        dec = getattr(getattr(dit, "model", None), "decoder", None)
+        if dec is None:
+            return
+        # Unwrap PEFT wrapper if present so we guard the actual AceStepDiTModel.forward directly
+        while hasattr(dec, "base_model") and hasattr(dec.base_model, "model"):
+            dec = dec.base_model.model
+        if getattr(dec, "_mra_ctx_guard", False):
+            return
+        orig_fwd = dec.forward
+
+        def _guarded_forward(*args, **kwargs):
+            hs = kwargs.get("hidden_states", args[0] if len(args) > 0 else None)
+            if hs is not None and hasattr(hs, "shape"):
+                b = hs.shape[0]
+                if "context_latents" in kwargs and kwargs["context_latents"] is not None:
+                    ctx = kwargs["context_latents"]
+                    if hasattr(ctx, "shape") and ctx.shape[0] != b:
+                        if ctx.shape[0] > b:
+                            kwargs["context_latents"] = ctx[:b]
+                        else:
+                            rep = (b + ctx.shape[0] - 1) // ctx.shape[0]
+                            kwargs["context_latents"] = ctx.repeat(rep, *([1] * (ctx.ndim - 1)))[:b]
+            return orig_fwd(*args, **kwargs)
+
+        dec.forward = _guarded_forward
+        dec._mra_ctx_guard = True
+        print("[DODO] Decoder context_latents batch guard active!", flush=True)
+    except Exception as e:
+        print(f"[DODO] Decoder guard note: {e}", flush=True)
+
+
 def _init_models():
     global dit, llm
     if dit is not None and llm is not None:
@@ -126,7 +160,9 @@ def _init_models():
     if not ok:
         raise RuntimeError(f"DiT init failed: {msg}")
     torch.cuda.empty_cache()
+    _patch_decoder_batch_guard()
     _ensure_lora("final_lora", 0.85)
+    _patch_decoder_batch_guard()
     print("=== DODO MODEL V1 SERVERLESS WORKER READY ===", flush=True)
 
 
